@@ -312,6 +312,9 @@
   .alert-box.err{background:var(--red-soft);border-color:var(--red)}
   .alert-box.warn{background:var(--amber-soft);border-color:var(--amber)}
   .alert-box .btn-stack{margin:10px 0 0}
+  .update-box{background:var(--teal-soft);border:1.5px solid var(--teal);border-radius:12px;
+    padding:13px 15px;margin:12px 0;font-size:14px}
+  .update-box .btn-stack{margin:10px 0 0}
   @media print{
     body{padding-bottom:0;background:#fff}
     .topbar,.bottomnav,.no-print,#toast-root,.overlay{display:none!important}
@@ -337,6 +340,7 @@
 </header>
 
 <div class="wrap no-print" id="alert-root" role="alert"></div>
+<div class="wrap no-print" id="update-root" role="status"></div>
 <main class="wrap">
   <section class="view" id="view-inicio" aria-label="Inicio"></section>
   <section class="view" id="view-movimientos" aria-label="Movimientos"></section>
@@ -362,9 +366,11 @@
 
 var LS_KEY = "casa-tracker-v1";
 /* Versión visible (pie de la pestaña Backup): actualizar solo acá. */
-var APP_VERSION = {number:"13", date:"18/12/2026"};
+var APP_VERSION = {number:"14", date:"18/12/2026"};
 var MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
 var MAX_BANKS = 10;
+var MAX_AMOUNT = 100000000; /* techo absurdo: protege de backups dañados sin tocar datos reales */
+var MIN_YEAR = 1990, MAX_YEAR = 2100; /* rango de fechas que sanitizeState conserva */
 var MAX_INSTALLMENTS = 600; /* definido antes de cargar el estado guardado */
 function defaultAccounts(){
   return [
@@ -471,15 +477,32 @@ function parseAmount(raw){
   return round2(parseFloat(s));
 }
 function amountInputValue(n){ return (Number(n)||0).toFixed(2).replace(".",","); }
+/* Rangos seguros (v14): ningún formulario acepta valores que
+   sanitizeState descartaría o ajustaría al recargar. */
+function amountRangeError(amount){
+  if(!isFinite(Number(amount)) || Math.abs(Number(amount))>MAX_AMOUNT)
+    return "El importe supera el máximo permitido de "+eur(MAX_AMOUNT)+
+      ". Revisá si sobra un cero: así no se guarda, porque al recargar se perdería.";
+  return null;
+}
+function dateRangeError(dateStr){
+  var p=parseDate(dateStr);
+  if(!p) return "La fecha no es válida.";
+  if(p.y<MIN_YEAR || p.y>MAX_YEAR)
+    return "La fecha tiene que estar entre el 01/01/"+MIN_YEAR+" y el 31/12/"+MAX_YEAR+
+      ". Revisá el año: fuera de ese rango no se guarda, porque al recargar se perdería.";
+  return null;
+}
 
 /* ---------- Estado y persistencia ---------- */
 function defaultState(){
   return {
-    version:4, rev:0,
+    version:5, rev:0,
     accounts:defaultAccounts(),
     movements:[],
     dues:[],
     templates:[],
+    deletions:[], /* tombstones: borrados que se propagan al fusionar backups nuevos */
     categories:{gasto:CAT_GASTO_DEF.slice(), ingreso:CAT_INGRESO_DEF.slice()},
     budgets:{},
     lastBackup:null
@@ -489,7 +512,6 @@ var corruptRecovered = false;
 var lastKnownRaw = null;      /* último contenido de localStorage que esta copia cargó o guardó */
 var saveBlockedExternal = false; /* otra pestaña/copia guardó cambios: no pisarlos */
 var saveError = false;        /* localStorage lleno/bloqueado: cambios NO guardados */
-var MAX_AMOUNT = 100000000; /* techo absurdo: protege de backups dañados sin tocar datos reales */
 function sanitizeState(raw, report){
   if(!raw || typeof raw!=="object") return null;
   report = report || {};
@@ -520,7 +542,13 @@ function sanitizeState(raw, report){
         name=baseName+" ("+nameN+")"; report.renamedAccounts++;
       }
       seenId[id]=1; seenName[normalizeName(name)]=1;
-      var kind=(a.kind==="efectivo"||a.type==="efectivo"||id==="efectivo")?"efectivo":"banco";
+      /* Tipo explícito manda (v14: al fusionar puede actualizarse el
+         tipo de una cuenta, incluso si su id es "efectivo"); sin tipo
+         declarado, el id "efectivo" sigue siendo la cuenta Efectivo
+         de los backups viejos. */
+      var kind=(a.kind==="efectivo"||a.type==="efectivo")?"efectivo"
+        :((a.kind==="banco"||a.type==="banco")?"banco"
+          :(id==="efectivo"?"efectivo":"banco"));
       if(kind==="efectivo" && seenCash) kind="banco"; /* Efectivo no se duplica */
       if(kind==="efectivo") seenCash=true;
       var initBal=isFinite(Number(a.initialBalance))?round2(Number(a.initialBalance)):0;
@@ -643,7 +671,10 @@ function sanitizeState(raw, report){
   if(raw.budgets && typeof raw.budgets==="object"){
     Object.keys(raw.budgets).forEach(function(k){
       var v=Number(raw.budgets[k]);
-      if(isFinite(v)&&v>0) st.budgets[String(k)]=round2(v);
+      if(isFinite(v)&&v>0){
+        if(v>MAX_AMOUNT){ v=MAX_AMOUNT; report.adjusted++; }
+        st.budgets[String(k)]=round2(v);
+      }
     });
   }
   /* Movimientos frecuentes (plantillas). Backups viejos sin este campo
@@ -709,6 +740,48 @@ function sanitizeState(raw, report){
     });
   }
   dedupeIds(st.movements); dedupeIds(st.dues); dedupeIds(st.templates);
+  /* Tombstones de borrado (v14). Backups viejos sin este campo quedan
+     con lista vacía: fusionan como unión y no borran nada. Un tombstone
+     cuyo registro sigue vivo en el mismo archivo se descarta (manda el
+     registro vivo, p. ej. tras deshacer un borrado). */
+  if(Array.isArray(raw.deletions)){
+    var delSeen={}, delList=[];
+    raw.deletions.forEach(function(d){
+      if(!d || typeof d!=="object") return;
+      var kind=String(d.kind||"");
+      if(["movement","due","template","category","budget"].indexOf(kind)===-1) return;
+      var entry={kind:kind,
+        id:d.id?String(d.id):null,
+        type:(d.type==="ingreso"?"ingreso":(d.type==="gasto"?"gasto":null)),
+        name:d.name?String(d.name).trim():null,
+        category:d.category?String(d.category).trim():null,
+        replacement:d.replacement?String(d.replacement).trim():null,
+        label:d.label?String(d.label).slice(0,120):null,
+        deletedAt:(d.deletedAt && !isNaN(Date.parse(d.deletedAt)))
+          ? d.deletedAt : new Date(0).toISOString()};
+      if((kind==="movement"||kind==="due"||kind==="template") && !entry.id) return;
+      if(kind==="category" && (!entry.type || !entry.name)) return;
+      if(kind==="budget" && !entry.category) return;
+      var key=deletionKey(entry);
+      if(delSeen[key]){
+        var prev=delList[delSeen[key]-1];
+        if(Date.parse(entry.deletedAt)>Date.parse(prev.deletedAt)) delList[delSeen[key]-1]=entry;
+        return;
+      }
+      delSeen[key]=delList.length+1;
+      delList.push(entry);
+    });
+    st.deletions=delList.filter(function(d){
+      if(d.kind==="movement") return !st.movements.some(function(m){return m.id===d.id;});
+      if(d.kind==="due") return !st.dues.some(function(x){return x.id===d.id;});
+      if(d.kind==="template") return !st.templates.some(function(x){return x.id===d.id;});
+      if(d.kind==="category") return !st.categories[d.type].some(function(c){
+        return normalizeName(c)===normalizeName(d.name); });
+      if(d.kind==="budget") return !Object.keys(st.budgets).some(function(c){
+        return normalizeName(c)===normalizeName(d.category); });
+      return true;
+    }).slice(-5000);
+  }
   if(raw.lastBackup && !isNaN(Date.parse(raw.lastBackup))) st.lastBackup=raw.lastBackup;
   /* Invariante: siempre al menos 1 banco activo (Efectivo no cuenta).
      Si un backup trae más de 10 bancos se conservan todos; solo se
@@ -771,6 +844,79 @@ function save(force){
   renderAlerts();
   if(recovered) toast("✅ Guardado recuperado: tus datos quedaron guardados en el teléfono.");
   return true;
+}
+/* ---------- Tombstones de borrado (v14) ----------
+   Cada borrado deja una marca con fecha. Al fusionar un backup nuevo,
+   las marcas permiten propagar el borrado a la otra copia de forma
+   explícita (se muestran en el plan y respetan la elección de
+   conflictos). Un backup viejo sin marcas nunca borra nada. */
+function deletionKey(d){
+  if(!d) return "";
+  if(d.kind==="category") return "category|"+d.type+"|"+normalizeName(d.name);
+  if(d.kind==="budget") return "budget|"+normalizeName(d.category);
+  return d.kind+"|"+d.id;
+}
+function findDeletion(list, probe){
+  var key=deletionKey(probe);
+  return (list||[]).filter(function(d){ return deletionKey(d)===key; })[0]||null;
+}
+function recordDeletion(kind, opts){
+  opts=opts||{};
+  if(!Array.isArray(state.deletions)) state.deletions=[];
+  var entry={kind:kind, id:opts.id||null, type:opts.type||null,
+    name:opts.name||null, category:opts.category||null,
+    replacement:opts.replacement||null, label:opts.label||null,
+    deletedAt:new Date().toISOString()};
+  var key=deletionKey(entry);
+  state.deletions=state.deletions.filter(function(d){ return deletionKey(d)!==key; });
+  state.deletions.push(entry);
+  if(state.deletions.length>5000) state.deletions=state.deletions.slice(-5000);
+  return entry;
+}
+function clearDeletion(kind, opts){
+  if(!Array.isArray(state.deletions)) return;
+  var probe={kind:kind}; opts=opts||{};
+  ["id","type","name","category"].forEach(function(k){ probe[k]=opts[k]||null; });
+  var key=deletionKey(probe);
+  state.deletions=state.deletions.filter(function(d){ return deletionKey(d)!==key; });
+}
+function deletionLabel(d){
+  if(d.label) return d.label;
+  if(d.kind==="movement") return "movimiento";
+  if(d.kind==="due") return "vencimiento";
+  if(d.kind==="template") return "frecuente";
+  if(d.kind==="category") return "categoría «"+d.name+"»";
+  if(d.kind==="budget") return "presupuesto de «"+d.category+"»";
+  return "registro";
+}
+/* ---------- Guardado fallido (v14): nunca éxito si save() dio false ---------- */
+function saveFailedMessage(what){
+  return "⚠ No se pudo guardar en el teléfono: "+(what||"el cambio")+
+    " quedó solo en pantalla y NO está guardado. Revisá el aviso de arriba: "+
+    "exportá un backup JSON, reintentá guardar o resolvé el conflicto entre pestañas.";
+}
+function saveFailedToast(what, undoFn, undoLabel){
+  toast(saveFailedMessage(what), true, undoFn||null, undoLabel||"Deshacer");
+}
+/* En formularios: el cambio ya está en memoria; se ofrece reintentar
+   guardar sin volver a aplicar el cambio (sin duplicar). */
+function sheetSaveError(sheet, what, onSaved){
+  var e=sheet.querySelector(".form-error");
+  if(!e){ saveFailedToast(what); return; }
+  e.innerHTML=esc(saveFailedMessage(what))+
+    '<div class="btn-stack" style="margin:10px 0 0">'+
+    '<button type="button" class="btn primary small-btn" data-save-retry>↻ Reintentar guardar</button></div>';
+  e.style.display="block";
+  if(e.scrollIntoView) e.scrollIntoView({block:"nearest"});
+  e.querySelector("[data-save-retry]").addEventListener("click",function(){
+    if(save()){
+      e.style.display="none"; e.innerHTML="";
+      renderAll();
+      if(onSaved) onSaved();
+    }else{
+      saveFailedToast(what);
+    }
+  });
 }
 function renderAlerts(){
   var root=document.getElementById("alert-root");
@@ -894,30 +1040,38 @@ function installmentRemainingText(info){
   if(info.isLast) return "es la última cuota (falta solo esta)";
   return "faltan "+info.remaining+" cuotas incluida la próxima";
 }
-/* Estimado de vencimientos que caen en un mes (proyecta recurrentes). */
+/* Estimado de vencimientos de un mes (v14, sin confusión):
+   - inMonth/total: ocurrencias que caen en el mes elegido.
+   - overdueBefore: ocurrencias impagas de meses anteriores al elegido
+     (p. ej. mensual €100 vencido el 20/11: en diciembre cae €100 y hay
+     €100 vencido anterior).
+   - pendingTotal: suma de ambos = pendiente hasta fin del mes elegido,
+     que es lo que descuenta el disponible real. Sin duplicar
+     ocurrencias ni pasar las cuotas restantes. */
 function duesEstimateForMonth(ym){
-  var total=0, items=[];
+  var inMonth=0, overdueBefore=0, items=[], overdueItems=[];
+  var paidKeys={};
+  state.movements.forEach(function(m){
+    if(m.dueId && m.dueDate) paidKeys[m.dueId+"|"+m.dueDate]=1;
+  });
   activeDues().forEach(function(d){
     var step=freqMonths(d.freq), date=d.date, guard=0;
-    /* Con cuotas, el plan se corta: no se proyectan más pagos que los
-       que faltan (incluida la próxima cuota). */
     var info=installmentInfo(d);
     var maxOccurrences=info?info.remaining:Infinity;
-    if(step===0){
-      if(monthKeyOf(date)===ym){ total+=d.amount; items.push({due:d,date:date}); }
-      return;
-    }
     var occurrence=0; /* 0 = próxima cuota cargada en d.date */
-    while(monthKeyOf(date)<ym && guard<1200){
-      date=addMonthsClamped(date,step,d.anchorDay); occurrence++; guard++;
-    }
-    guard=0;
-    while(monthKeyOf(date)===ym && guard<24){
-      if(occurrence<maxOccurrences){ total+=d.amount; items.push({due:d,date:date}); }
+    while(monthKeyOf(date)<=ym && occurrence<maxOccurrences && guard<2400){
+      if(d.lastPaidFor!==date && !paidKeys[d.id+"|"+date]){
+        if(monthKeyOf(date)===ym){ inMonth+=d.amount; items.push({due:d,date:date}); }
+        else { overdueBefore+=d.amount; overdueItems.push({due:d,date:date}); }
+      }
+      if(step===0) break;
       date=addMonthsClamped(date,step,d.anchorDay); occurrence++; guard++;
     }
   });
-  return {total:round2(total), items:items};
+  return {total:round2(inMonth), inMonth:round2(inMonth),
+    overdueBefore:round2(overdueBefore),
+    pendingTotal:round2(inMonth+overdueBefore),
+    items:items, overdueItems:overdueItems};
 }
 function dueStatus(d){
   var diff = daysBetween(todayStr(), d.date);
@@ -1016,40 +1170,78 @@ function pendingDuesUntilMonthEnd(refDate){
   });
   var countedKeys={};
   items.forEach(function(it){ countedKeys[it.due.id+"|"+it.date]=1; });
-  var futureByAccount={}, futureTotal=0, futureCount=0;
+  var futureByAccount={}, futureTotal=0, futureCount=0, futureItems=[];
   state.movements.forEach(function(m){
     if(m.date<=today || m.date>endDate) return;
     if(m.dueId && m.dueDate && countedKeys[m.dueId+"|"+m.dueDate]) return;
     futureCount++;
     state.accounts.forEach(function(a){
       var delta=movementDeltaFor(m,a.id);
-      if(delta) futureByAccount[a.id]=round2((futureByAccount[a.id]||0)+delta);
+      if(delta){
+        futureByAccount[a.id]=round2((futureByAccount[a.id]||0)+delta);
+        futureItems.push({date:m.date, accountId:a.id, delta:delta, label:m.desc||m.category});
+      }
     });
   });
   Object.keys(futureByAccount).forEach(function(k){
     futureTotal=round2(futureTotal+futureByAccount[k]);
   });
+  /* Mínimo proyectado intermedio (v14): línea de tiempo cronológica
+     desde el saldo actual, con vencimientos impagos (los vencidos
+     cuentan hoy, porque ya hay que pagarlos) y movimientos futuros
+     cargados, sin duplicar pagos vinculados. El mismo día se aplican
+     primero los egresos y después los ingresos (criterio prudente).
+     Así, saldo €100 con vencimiento €150 el 20 y sueldo €1.000 el 28
+     da disponible a fin de mes €950 pero mínimo −€50 el 20. */
+  var events=[];
+  items.forEach(function(it){
+    if(it.amount) events.push({date:it.date<today?today:it.date, dueDate:it.date,
+      accountId:it.due.accountId, delta:-it.amount, label:it.due.name});
+  });
+  futureItems.forEach(function(fi){ events.push(fi); });
+  events.sort(function(a,b){
+    if(a.date!==b.date) return a.date<b.date?-1:1;
+    return a.delta-b.delta; /* egresos antes que ingresos el mismo día */
+  });
+  function minimumFor(startBalance, accountId){
+    var bal=startBalance, min={amount:round2(bal), date:today};
+    events.forEach(function(ev){
+      if(accountId && ev.accountId!==accountId) return;
+      bal=round2(bal+ev.delta);
+      if(bal<min.amount) min={amount:bal, date:ev.date};
+    });
+    return min;
+  }
+  var minimumByAccount={};
+  state.accounts.forEach(function(a){
+    minimumByAccount[a.id]=minimumFor(accountBalance(a.id).current, a.id);
+  });
+  var minimumTotal=minimumFor(totalBalance(), null);
   return {items:items, total:total, byAccount:byAccount, endDate:endDate,
     month:ref.y+"-"+pad2(ref.m), dueCount:Object.keys(dueIds).length,
     variableCount:variableCount, zeroCount:zeroCount,
-    futureByAccount:futureByAccount, futureTotal:futureTotal, futureCount:futureCount};
+    futureByAccount:futureByAccount, futureTotal:futureTotal, futureCount:futureCount,
+    minimum:{total:minimumTotal, byAccount:minimumByAccount}};
 }
 function accountAvailable(accountId, pending){
   var p=pending||pendingDuesUntilMonthEnd();
   var bal=accountBalance(accountId).current;
   var pend=round2(p.byAccount[accountId]||0);
   var fut=round2((p.futureByAccount||{})[accountId]||0);
-  return {balance:bal, pending:pend, future:fut, available:round2(bal-pend+fut)};
+  return {balance:bal, pending:pend, future:fut, available:round2(bal-pend+fut),
+    minimum:(p.minimum&&p.minimum.byAccount[accountId])||null};
 }
 function availableTotal(pending){
   var p=pending||pendingDuesUntilMonthEnd();
   var bal=totalBalance();
   var fut=round2(p.futureTotal||0);
   return {balance:bal, pending:p.total, future:fut,
-    available:round2(bal-p.total+fut)};
+    available:round2(bal-p.total+fut),
+    minimum:(p.minimum&&p.minimum.total)||null};
 }
 function hasAnyData(){
   if(state.movements.length||state.dues.length||state.templates.length) return true;
+  if(Array.isArray(state.deletions)&&state.deletions.length) return true;
   if(Object.keys(state.budgets).length) return true;
   if(customCategories("gasto").length||customCategories("ingreso").length) return true;
   /* Bancos/saldos iniciales cargados aunque no haya movimientos. */
@@ -1121,7 +1313,12 @@ function accountRowHtml(a, withMonth, pending){
       eur(av.available)+"</span>"+
       " (vencimientos pendientes: "+eur(av.pending)+
       (av.future?(" · movimientos futuros netos: "+(av.future>0?"+":"−")+eur(Math.abs(av.future))):"")+")"+
-      (av.available<0?" ⚠ no alcanza para los vencimientos de esta cuenta":"");
+      (av.available<0?" ⚠ no alcanza para los vencimientos de esta cuenta":"")+
+      ((av.minimum && (av.minimum.amount<av.available || av.minimum.amount<0))
+        ? '<br><span class="avail-line '+(av.minimum.amount<0?"neg":"")+'">Mínimo proyectado: '+
+          eur(av.minimum.amount)+" el "+fmtDate(av.minimum.date)+"</span>"+
+          (av.minimum.amount<0?" ⚠ ese día faltaría saldo en esta cuenta":"")
+        : "");
   }
   if(withMonth){
     var st=accountMonthStats(a.id, ui.month);
@@ -1194,6 +1391,17 @@ function balancesCardHtml(withMonth, context){
         ? " ⚠ "+pending.zeroCount+" vencimiento(s) sin importe cargado no descuentan nada: cargales el estimado para un disponible real."
         : "")+
       (avT.available<0?" <b>⚠ El disponible queda negativo: revisá qué cuenta necesita saldo.</b>":"")+
+      (avT.minimum
+        ? "<br><b>Mínimo proyectado hasta fin de mes: "+eur(avT.minimum.amount)+
+          " el "+fmtDate(avT.minimum.date)+"</b>"+
+          (avT.minimum.date===todayStr() && avT.minimum.amount>=avT.available
+            ? " (hoy: no baja de ahí en lo que queda del mes)."
+            : " (el punto más bajo en el camino, contando vencimientos y movimientos futuros en orden; el mismo día primero egresos).")+
+          (avT.minimum.amount<0 && avT.available>=0
+            ? " <b>⚠ Aunque a fin de mes alcance, ese día faltaría saldo: adelantá un ingreso o cubrí la cuenta antes.</b>"
+            : (avT.minimum.amount<0
+              ? " <b>⚠ Ese día faltaría saldo: revisá qué cuenta necesita cobertura.</b>" : ""))
+        : "")+
       "</div></div>";
   }
   visibleActive.forEach(function(a){ html+=accountRowHtml(a,withMonth,pending); });
@@ -1428,8 +1636,19 @@ function renderInicio(){
       'Los datos viven solo en este teléfono: exportá el JSON y guardalo en un lugar seguro.'+
       '<button type="button" class="btn primary" data-action="export-json">⬇ Exportar backup JSON ahora</button></div>';
   }
+  var futureInMonth=t.list.filter(function(m){ return m.date>todayStr(); });
+  var futureNet=round2(futureInMonth.reduce(function(a,m){
+    return a+(m.type==="ingreso"?m.amount:(m.type==="gasto"?-m.amount:0));
+  },0));
   html += '<div class="card balance-card"><div class="lbl">Balance del mes (ingresos − gastos) · '+esc(monthLabel(ui.month))+'</div>'+
     '<div class="big">'+eur(t.balance)+'</div><div class="saved">'+esc(savedTxt)+'</div>'+
+    (futureInMonth.length
+      ? '<div class="saved">⚠ Incluye '+futureInMonth.length+
+        ' movimiento(s) futuro(s) ya cargado(s) en este mes (neto '+
+        (futureNet>=0?"+":"−")+eur(Math.abs(futureNet))+
+        '): todavía no entraron ni salieron, así que el balance y el ahorro son <b>proyectados</b>, no realizados. '+
+        'El saldo acumulado de abajo es a hoy.</div>'
+      : "")+
     '<div class="inc-exp"><div class="box"><div class="t">Ingresos</div><div class="v">'+eur(t.income)+'</div></div>'+
     '<div class="box"><div class="t">Gastos</div><div class="v">'+eur(t.expense)+'</div></div></div></div>';
   if(!backupIsStale() && state.lastBackup){
@@ -1613,6 +1832,18 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Vencidos</div><div class="v '+(overdue.length?"neg":"")+'">'+overdue.length+"</div></div>"+
     '<div class="t"><div class="k">Próximos 7 días</div><div class="v">'+next7.length+"</div></div>"+
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
+    '<div class="info-box">💶 <b>Pendiente hasta fin de '+esc(MESES[+ui.month.slice(5,7)-1])+
+    ": "+eur(est.pendingTotal)+"</b> = "+eur(est.inMonth)+" que cae en "+
+    esc(MESES[+ui.month.slice(5,7)-1])+
+    (est.overdueBefore>0
+      ? " + <b>"+eur(est.overdueBefore)+"</b> "+
+        (ui.month<=today.slice(0,7)
+          ? "vencido de meses anteriores, todavía impago"
+          : "de meses anteriores a "+esc(MESES[+ui.month.slice(5,7)-1])+
+            " (incluye vencidos impagos y lo que cae antes)")+
+        ". El disponible real de Inicio descuenta el total pendiente, no solo lo del mes."
+      : ", sin vencidos anteriores impagos.")+
+    "</div>"+
     '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
     '<button type="button" class="btn teal" data-action="export-ics-all">📅 Exportar todos como .ics</button></div>'+
     '<div class="help-row"><button type="button" class="help-btn" data-action="venc-help" '+
@@ -1840,11 +2071,22 @@ function renderBackup(){
     inp.addEventListener("change",function(){
       var cat=inp.getAttribute("data-budget-cat");
       var raw=inp.value.trim();
-      if(!raw){ delete state.budgets[cat]; save(); toast("Presupuesto de "+cat+" eliminado."); return; }
+      if(!raw){
+        if(cat in state.budgets){
+          delete state.budgets[cat];
+          recordDeletion("budget",{category:cat,label:"presupuesto de «"+cat+"»"});
+        }
+        if(save()){ renderAll(); toast("Presupuesto de "+cat+" eliminado."); }
+        else{ renderAll(); saveFailedToast("la eliminación del presupuesto de "+cat); }
+        return;
+      }
       var v=parseAmount(raw);
       if(isNaN(v)||v<=0){ toast("Importe no válido para "+cat+".",true); renderBackup(); return; }
-      state.budgets[cat]=v; save(); inp.value=amountInputValue(v);
-      toast("Presupuesto de "+cat+": "+eur(v)+" por mes.");
+      if(amountRangeError(v)){ toast(amountRangeError(v),true); renderBackup(); return; }
+      state.budgets[cat]=v;
+      clearDeletion("budget",{category:cat});
+      if(save()){ renderAll(); toast("Presupuesto de "+cat+": "+eur(v)+" por mes."); }
+      else{ renderAll(); saveFailedToast("el presupuesto de "+cat); }
     });
   });
 }
@@ -2052,6 +2294,8 @@ function movementForm(existing, presetType, template){
     if(!category||!accountById(accountId))
       return fieldError(sheet,"Elegí categoría y banco/cuenta para el frecuente.");
     var amt=parseAmount(sheet.querySelector("#f-amount").value);
+    if(!isNaN(amt)&&amt>0&&amountRangeError(amt))
+      return fieldError(sheet,amountRangeError(amt));
     var preset=(!isNaN(amt)&&amt>0)?amt:null;
     var dup=findDuplicateTemplate({type:type, name:desc, category:category,
       accountId:accountId, amount:preset, fixed:type==="gasto"&&fixed}, null);
@@ -2061,8 +2305,13 @@ function movementForm(existing, presetType, template){
     state.templates.push({id:uid(), type:type, name:desc, category:category,
       accountId:accountId, account:accountName(accountId), amount:preset,
       fixed:type==="gasto"?fixed:false});
-    save(); renderAll();
-    toast("⭐ Frecuente «"+desc+"» guardado. Lo ves en Movimientos, arriba de la búsqueda.");
+    if(save()){ renderAll();
+      toast("⭐ Frecuente «"+desc+"» guardado. Lo ves en Movimientos, arriba de la búsqueda.");
+    }else{ renderAll();
+      sheetSaveError(sheet,"el frecuente «"+desc+"»",function(){
+        toast("⭐ Frecuente «"+desc+"» guardado. Lo ves en Movimientos, arriba de la búsqueda.");
+      });
+    }
   });
   function attemptSave(forceDuplicate){
     if(submitted) return;
@@ -2075,7 +2324,8 @@ function movementForm(existing, presetType, template){
     var accountId=sheet.querySelector("#f-account").value;
     var toAccountId=isTr?sheet.querySelector("#f-to-account").value:null;
     if(isNaN(amount)||amount<=0) return fieldError(sheet,"Cargá un importe mayor que cero (ej.: 45,90).");
-    if(!parseDate(date)) return fieldError(sheet,"La fecha no es válida.");
+    if(amountRangeError(amount)) return fieldError(sheet,amountRangeError(amount));
+    if(dateRangeError(date)) return fieldError(sheet,dateRangeError(date));
     if(!desc && !isTr) return fieldError(sheet,"Escribí una descripción corta.");
     if(!category) return fieldError(sheet,"Elegí una categoría.");
     if(!accountById(accountId)) return fieldError(sheet,"Elegí el banco/cuenta.");
@@ -2118,17 +2368,26 @@ function movementForm(existing, presetType, template){
       }
     }
     submitted=true;
-    if(newCat && state.categories[type].indexOf(category)===-1)
+    if(newCat && state.categories[type].indexOf(category)===-1){
       state.categories[type].push(category);
+      clearDeletion("category",{type:type,name:category});
+    }
+    var successMsg;
     if(isEdit){
       Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
-      toast("Movimiento actualizado.");
+      successMsg="Movimiento actualizado.";
     }else{
       data.id=uid(); data.dueId=null; data.dueDate=null;
+      data.installmentCurrent=null; data.installmentTotal=null;
       state.movements.push(data);
-      toast((type==="gasto"?"Gasto":(type==="ingreso"?"Ingreso":"Transferencia"))+" de "+eur(amount)+" guardado en "+accountName(accountId)+".");
+      successMsg=(type==="gasto"?"Gasto":(type==="ingreso"?"Ingreso":"Transferencia"))+" de "+eur(amount)+" guardado en "+accountName(accountId)+".";
     }
-    save(); closeSheet(); renderAll();
+    if(save()){ closeSheet(); renderAll(); toast(successMsg); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el movimiento",function(){
+        closeSheet(); renderAll(); toast(successMsg);
+      });
+    }
   }
   sheet.querySelector("#mov-form").addEventListener("submit",function(e){
     e.preventDefault();
@@ -2180,12 +2439,16 @@ function templatesManagerForm(){
       if(!t) return;
       var idx=state.templates.indexOf(t);
       state.templates.splice(idx,1);
-      save(); renderAll(); templatesManagerForm();
-      toast("Frecuente «"+t.name+"» eliminado.", false, function(){
+      recordDeletion("template",{id:t.id,label:"frecuente «"+t.name+"»"});
+      var savedDel=save(); renderAll(); templatesManagerForm();
+      var undoTpl=function(){
         state.templates.splice(Math.min(idx,state.templates.length),0,t);
-        save(); renderAll(); templatesManagerForm();
-        toast("Frecuente recuperado.");
-      });
+        clearDeletion("template",{id:t.id});
+        if(save()){ renderAll(); templatesManagerForm(); toast("Frecuente recuperado."); }
+        else{ renderAll(); templatesManagerForm(); saveFailedToast("la recuperación del frecuente"); }
+      };
+      if(savedDel) toast("Frecuente «"+t.name+"» eliminado.", false, undoTpl);
+      else saveFailedToast("la eliminación del frecuente «"+t.name+"»", undoTpl);
     });
   });
 }
@@ -2258,6 +2521,8 @@ function templateForm(existing){
     if(!name) return fieldError(sheet,"Escribí el nombre del frecuente.");
     if(amountRaw && (isNaN(amount)||amount<=0))
       return fieldError(sheet,"El importe prefijado no es válido (o dejalo vacío).");
+    if(amountRaw && amountRangeError(amount))
+      return fieldError(sheet,amountRangeError(amount));
     if(!category) return fieldError(sheet,"Elegí una categoría.");
     if(!accountById(accountId)) return fieldError(sheet,"Elegí el banco/cuenta.");
     var data={type:type, name:name, category:category, accountId:accountId,
@@ -2266,15 +2531,22 @@ function templateForm(existing){
     if(findDuplicateTemplate(data, isEdit?existing.id:null))
       return fieldError(sheet,"Ya existe un frecuente igual (mismo nombre, categoría, banco, importe y fijo/variable). Cambiá algún dato o editá el que ya tenés.");
     submitted=true;
-    if(newCat && state.categories[type].indexOf(category)===-1)
+    if(newCat && state.categories[type].indexOf(category)===-1){
       state.categories[type].push(category);
+      clearDeletion("category",{type:type,name:category});
+    }
     if(isEdit){
       Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
     }else{
       data.id=uid(); state.templates.push(data);
     }
-    save(); renderAll(); templatesManagerForm();
-    toast("⭐ Frecuente «"+name+"» "+(isEdit?"actualizado":"creado")+".");
+    var tplMsg="⭐ Frecuente «"+name+"» "+(isEdit?"actualizado":"creado")+".";
+    if(save()){ renderAll(); templatesManagerForm(); toast(tplMsg); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el frecuente «"+name+"»",function(){
+        renderAll(); templatesManagerForm(); toast(tplMsg);
+      });
+    }
   });
 }
 
@@ -2350,8 +2622,12 @@ function reconcileForm(preselectedId){
     if(!accountById(accountId)) return fieldError(sheet,"Elegí la cuenta.");
     var real=parseSignedAmount(sheet.querySelector("#r-real").value);
     if(isNaN(real)) return fieldError(sheet,"Cargá el saldo real que muestra tu banco (ej.: 5.860,39).");
+    if(amountRangeError(real)) return fieldError(sheet,amountRangeError(real));
     var tracker=accountBalance(accountId).current;
     var diff=round2(real-tracker);
+    if(amountRangeError(diff))
+      return fieldError(sheet,"La diferencia a ajustar ("+eur(diff)+") supera el máximo permitido de "+
+        eur(MAX_AMOUNT)+". Revisá el saldo real y el saldo inicial de la cuenta antes de conciliar.");
     if(diff===0){
       toast("✅ El saldo de "+accountName(accountId)+" ya coincide ("+eur(real)+"). No se registró ningún ajuste.");
       closeSheet(); return;
@@ -2371,14 +2647,21 @@ function reconcileForm(preselectedId){
       installmentCurrent:null, installmentTotal:null
     };
     state.movements.push(movement);
-    save(); closeSheet(); renderAll();
-    toast("⚖ Ajuste de "+(diff>0?"+":"−")+eur(Math.abs(diff))+" registrado en "+
-      accountName(accountId)+". Nuevo saldo: "+eur(accountBalance(accountId).current)+".",
-      false, function(){
-        state.movements=state.movements.filter(function(m){ return m.id!==movement.id; });
-        save(); renderAll();
+    var undoAdj=function(){
+      state.movements=state.movements.filter(function(m){ return m.id!==movement.id; });
+      recordDeletion("movement",{id:movement.id,label:"ajuste de conciliación de "+accountName(accountId)});
+      if(save()){ renderAll();
         toast("Ajuste deshecho: "+accountName(accountId)+" volvió a "+eur(accountBalance(accountId).current)+".");
-      }, "Deshacer ajuste");
+      }else{ renderAll(); saveFailedToast("deshacer el ajuste"); }
+    };
+    var adjMsg="⚖ Ajuste de "+(diff>0?"+":"−")+eur(Math.abs(diff))+" registrado en "+
+      accountName(accountId)+". Nuevo saldo: "+eur(accountBalance(accountId).current)+".";
+    if(save()){ closeSheet(); renderAll(); toast(adjMsg,false,undoAdj,"Deshacer ajuste"); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el ajuste de conciliación",function(){
+        closeSheet(); renderAll(); toast(adjMsg,false,undoAdj,"Deshacer ajuste");
+      });
+    }
   });
 }
 function adjustmentForm(existing){
@@ -2424,7 +2707,8 @@ function adjustmentForm(existing){
     var accountId=sheet.querySelector("#a-account").value;
     if(isNaN(amount)||amount===0)
       return fieldError(sheet,"El ajuste no puede ser cero (ej.: -12,50 o 8,00). Si no hace falta, eliminalo.");
-    if(!parseDate(date)) return fieldError(sheet,"La fecha no es válida.");
+    if(amountRangeError(amount)) return fieldError(sheet,amountRangeError(amount));
+    if(dateRangeError(date)) return fieldError(sheet,dateRangeError(date));
     if(!accountById(accountId)) return fieldError(sheet,"Elegí la cuenta.");
     submitted=true;
     existing.amount=round2(amount);
@@ -2434,9 +2718,14 @@ function adjustmentForm(existing){
     existing.desc="Ajuste de conciliación — "+accountName(accountId);
     existing.category="Ajuste de conciliación";
     existing.note=sheet.querySelector("#a-note").value.trim();
-    save(); closeSheet(); renderAll();
-    toast("⚖ Ajuste actualizado. Saldo de "+accountName(accountId)+": "+
-      eur(accountBalance(accountId).current)+".");
+    var adjUpdMsg="⚖ Ajuste actualizado. Saldo de "+accountName(accountId)+": "+
+      eur(accountBalance(accountId).current)+".";
+    if(save()){ closeSheet(); renderAll(); toast(adjUpdMsg); }
+    else{ renderAll();
+      sheetSaveError(sheet,"la edición del ajuste",function(){
+        closeSheet(); renderAll(); toast(adjUpdMsg);
+      });
+    }
   });
 }
 
@@ -2505,10 +2794,23 @@ function renameCategoryForm(type, cat){
     });
     if(dup) return fieldError(sheet,"Ya existe una categoría «"+newCat+"» de "+
       (type==="gasto"?"gasto":"ingreso")+" (sin importar mayúsculas ni acentos). Si querés unirlas, usá Fusionar.");
+    if(type==="gasto" && (cat in state.budgets) && (newCat in state.budgets) &&
+       amountRangeError(round2(state.budgets[cat]+state.budgets[newCat])))
+      return fieldError(sheet,"El presupuesto resultante superaría el máximo permitido de "+
+        eur(MAX_AMOUNT)+". Bajá uno de los presupuestos antes de renombrar.");
     submitted=true;
     applyCategoryRename(type,cat,newCat);
-    save(); closeSheet(); renderAll();
-    toast("Categoría «"+cat+"» renombrada a «"+newCat+"» en movimientos, vencimientos, frecuentes y presupuesto.");
+    if(normalizeName(cat)!==normalizeName(newCat))
+      recordDeletion("category",{type:type,name:cat,replacement:newCat,
+        label:"categoría «"+cat+"» renombrada a «"+newCat+"»"});
+    clearDeletion("category",{type:type,name:newCat});
+    var renMsg="Categoría «"+cat+"» renombrada a «"+newCat+"» en movimientos, vencimientos, frecuentes y presupuesto.";
+    if(save()){ closeSheet(); renderAll(); toast(renMsg); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el renombre de la categoría",function(){
+        closeSheet(); renderAll(); toast(renMsg);
+      });
+    }
   });
 }
 function mergeCategoryForm(type, cat, mode){
@@ -2524,11 +2826,23 @@ function mergeCategoryForm(type, cat, mode){
       (usage.budget?(", pero sí un presupuesto de "+eur(usage.budget)+" que también se elimina"):"")+
       ". ¿La eliminamos?",
       "Sí, eliminar", true, function(){
+        var hadBudget=(type==="gasto" && (cat in state.budgets))?state.budgets[cat]:null;
         state.categories[type]=state.categories[type].filter(function(c){ return c!==cat; });
         if(type==="gasto") delete state.budgets[cat];
         if(ui.filterCat===cat) ui.filterCat="todas";
-        save(); renderAll();
-        toast("Categoría «"+cat+"» eliminada.");
+        recordDeletion("category",{type:type,name:cat,label:"categoría «"+cat+"»"});
+        if(hadBudget!==null)
+          recordDeletion("budget",{category:cat,label:"presupuesto de «"+cat+"»"});
+        var undoCat=function(){
+          if(state.categories[type].indexOf(cat)===-1) state.categories[type].push(cat);
+          if(hadBudget!==null) state.budgets[cat]=hadBudget;
+          clearDeletion("category",{type:type,name:cat});
+          clearDeletion("budget",{category:cat});
+          if(save()){ renderAll(); toast("Categoría «"+cat+"» recuperada."); }
+          else{ renderAll(); saveFailedToast("la recuperación de la categoría"); }
+        };
+        if(save()){ renderAll(); toast("Categoría «"+cat+"» eliminada.",false,undoCat); }
+        else{ renderAll(); saveFailedToast("la eliminación de la categoría «"+cat+"»",undoCat); }
       });
     return;
   }
@@ -2575,15 +2889,44 @@ function mergeCategoryForm(type, cat, mode){
     if(submitted) return;
     var dest=sheet.querySelector("#c-dest").value;
     if(!dest||dest===cat) return fieldError(sheet,"Elegí una categoría destino distinta.");
+    if(type==="gasto" && (cat in state.budgets) && (dest in state.budgets) &&
+       amountRangeError(round2(state.budgets[cat]+state.budgets[dest])))
+      return fieldError(sheet,"El presupuesto resultante de «"+dest+"» superaría el máximo permitido de "+
+        eur(MAX_AMOUNT)+". Bajá uno de los presupuestos antes de fusionar.");
     submitted=true;
     applyCategoryMerge(type,cat,dest);
-    save(); closeSheet(); renderAll();
-    toast(isDelete
+    recordDeletion("category",{type:type,name:cat,replacement:dest,
+      label:"categoría «"+cat+"» fusionada en «"+dest+"»"});
+    var mergeMsg=isDelete
       ? "Categoría «"+cat+"» eliminada: todo pasó a «"+dest+"» sin perder movimientos."
-      : "Categoría «"+cat+"» fusionada en «"+dest+"».");
+      : "Categoría «"+cat+"» fusionada en «"+dest+"».";
+    if(save()){ closeSheet(); renderAll(); toast(mergeMsg); }
+    else{ renderAll();
+      sheetSaveError(sheet,"la fusión de la categoría",function(){
+        closeSheet(); renderAll(); toast(mergeMsg);
+      });
+    }
   });
 }
 
+/* Día ancla al editar (v14): editar solo la nota (o cualquier campo sin
+   tocar la fecha) conserva el ancla, aunque la ocurrencia visible esté
+   recortada a fin de mes: mensual 28/02 con ancla 31 sigue ancla 31 y
+   el próximo cae 31/03. Si Juan cambia la fecha a propósito, el ancla
+   sale del día elegido, salvo que elija el último día de un mes corto
+   y el ancla anterior era mayor (29/30/31): ahí se conserva el ancla
+   anterior, porque elegir 28/02 viniendo de un 31 es "fin de mes", no
+   "quiero el 28 siempre". Para fijar un 28 real, primero se pasa la
+   fecha a un día menor (p. ej. 27) y después al 28. */
+function deriveAnchorDay(existing, newDate){
+  var p=parseDate(newDate);
+  if(!p) return 1;
+  if(!existing) return p.d;
+  var oldAnchor=existing.anchorDay||(parseDate(existing.date)?parseDate(existing.date).d:p.d);
+  if(newDate===existing.date) return oldAnchor;
+  if(p.d===daysInMonth(p.y,p.m) && oldAnchor>p.d) return oldAnchor;
+  return p.d;
+}
 function dueForm(existing){
   var isEdit=!!existing;
   var d=existing||{name:"", category:"Servicios", amount:"", fixedVar:"variable",
@@ -2599,7 +2942,12 @@ function dueForm(existing){
     '<div class="two"><div class="field"><label for="d-amount">Importe estimado (€)</label>'+
       '<input id="d-amount" inputmode="decimal" placeholder="Ej.: 85,00" value="'+(d.amount?amountInputValue(d.amount):"")+'"></div>'+
     '<div class="field"><label for="d-date">Próxima fecha *</label>'+
-      '<input id="d-date" type="date" value="'+esc(d.date)+'"></div></div>'+
+      '<input id="d-date" type="date" value="'+esc(d.date)+'">'+
+      ((isEdit && d.anchorDay && parseDate(d.date) && d.anchorDay>parseDate(d.date).d)
+        ? '<div class="hint">Día ancla: '+d.anchorDay+' (en meses cortos cae el último día y después vuelve al '+
+          d.anchorDay+'). Editar sin cambiar la fecha conserva el ancla.</div>'
+        : "")+
+      "</div></div>"+
     '<div class="field"><label>Importe</label><div class="seg">'+
       '<button type="button" data-seg-fv="fijo">Fijo (siempre igual)</button>'+
       '<button type="button" data-seg-fv="variable">Variable (cambia)</button></div></div>'+
@@ -2667,7 +3015,8 @@ function dueForm(existing){
     var dateVal=sheet.querySelector("#d-date").value;
     if(step>0 && info.remaining>1 && parseDate(dateVal)){
       txt+=" Última cuota estimada: "+
-        fmtDate(addMonthsClamped(dateVal,(info.remaining-1)*step,parseDate(dateVal).d))+".";
+        fmtDate(addMonthsClamped(dateVal,(info.remaining-1)*step,
+          deriveAnchorDay(isEdit?existing:null,dateVal)))+".";
     }
     el.textContent=txt;
   }
@@ -2695,7 +3044,8 @@ function dueForm(existing){
     var warn=parseInt(sheet.querySelector("#d-warn").value,10);
     if(!name) return fieldError(sheet,"Escribí el nombre del vencimiento.");
     if(amountRaw && (isNaN(amount)||amount<0)) return fieldError(sheet,"El importe estimado no es válido.");
-    if(!parseDate(date)) return fieldError(sheet,"La fecha no es válida.");
+    if(amountRaw && amountRangeError(amount)) return fieldError(sheet,amountRangeError(amount));
+    if(dateRangeError(date)) return fieldError(sheet,dateRangeError(date));
     if(isNaN(warn)||warn<0||warn>60) return fieldError(sheet,"Los días de aviso van de 0 a 60.");
     if(!accountById(sheet.querySelector("#d-account").value))
       return fieldError(sheet,"Elegí el banco de donde se descuenta.");
@@ -2712,7 +3062,7 @@ function dueForm(existing){
       account:accountName(sheet.querySelector("#d-account").value),
       note:sheet.querySelector("#d-note").value.trim(),
       installmentCurrent:inst.current, installmentTotal:inst.total,
-      anchorDay:parseDate(date).d};
+      anchorDay:deriveAnchorDay(isEdit?existing:null,date)};
     var savedDue, unFinished=false;
     if(isEdit){
       var dateChanged = existing.date!==date;
@@ -2732,17 +3082,24 @@ function dueForm(existing){
       state.dues.push(data);
       savedDue=data;
     }
-    save(); closeSheet(); renderAll();
-    if(isEdit && savedDue.active){
-      toast("Vencimiento actualizado. Google: pendiente — el evento en Google no se ajusta solo.",
-        false, function(){ openGoogleForDue(savedDue,true); }, "Actualizar en Google Calendar");
-    }else if(!isEdit){
-      toast("Vencimiento «"+name+"» guardado para el "+fmtDate(date)+". Google: pendiente.",
-        false, function(){ openGoogleForDue(savedDue,false); }, "Agregar a Google Calendar");
-    }else if(unFinished){
-      toast("Vencimiento actualizado y ya no figura finalizado. Está desactivado: activalo con ▶ para seguir pagándolo.");
-    }else{
-      toast("Vencimiento actualizado.");
+    var dueSuccess=function(){
+      if(isEdit && savedDue.active){
+        toast("Vencimiento actualizado. Google: pendiente — el evento en Google no se ajusta solo.",
+          false, function(){ openGoogleForDue(savedDue,true); }, "Actualizar en Google Calendar");
+      }else if(!isEdit){
+        toast("Vencimiento «"+name+"» guardado para el "+fmtDate(date)+". Google: pendiente.",
+          false, function(){ openGoogleForDue(savedDue,false); }, "Agregar a Google Calendar");
+      }else if(unFinished){
+        toast("Vencimiento actualizado y ya no figura finalizado. Está desactivado: activalo con ▶ para seguir pagándolo.");
+      }else{
+        toast("Vencimiento actualizado.");
+      }
+    };
+    if(save()){ closeSheet(); renderAll(); dueSuccess(); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el vencimiento «"+name+"»",function(){
+        closeSheet(); renderAll(); dueSuccess();
+      });
     }
   });
 }
@@ -2810,7 +3167,15 @@ function payDueForm(due){
     var amount=parseAmount(sheet.querySelector("#p-amount").value);
     var date=sheet.querySelector("#p-date").value;
     if(isNaN(amount)||amount<=0) return fieldError(sheet,"Cargá el importe real pagado, mayor que cero.");
-    if(!parseDate(date)) return fieldError(sheet,"La fecha de pago no es válida.");
+    if(amountRangeError(amount)) return fieldError(sheet,amountRangeError(amount));
+    if(dateRangeError(date)) return fieldError(sheet,dateRangeError(date));
+    if(dateRangeError(due.date))
+      return fieldError(sheet,"La fecha de este vencimiento ("+fmtDate(due.date)+
+        ") está fuera del rango permitido (1990–2100). Editalo primero y después marcalo pagado.");
+    if(nextDate && !isLastInstallment && dateRangeError(nextDate))
+      return fieldError(sheet,"Al pagar, la próxima fecha quedaría el "+fmtDate(nextDate)+
+        ", fuera del rango permitido (hasta el 31/12/"+MAX_YEAR+"). No se registró el pago: "+
+        "editá el vencimiento o desactivalo antes de seguir.");
     var already=state.movements.some(function(m){ return m.dueId===due.id && m.dueDate===due.date; });
     if(already || due.lastPaidFor===due.date){
       return fieldError(sheet,"Este vencimiento ya tiene un pago registrado. No se duplicó nada.");
@@ -2843,37 +3208,46 @@ function payDueForm(due){
       due.date=addMonthsClamped(due.date,stepMonths,due.anchorDay);
       if(info) due.installmentCurrent=info.current+1;
     }
-    save(); closeSheet(); renderAll();
     function undoPayment(){
       state.movements=state.movements.filter(function(m){ return m.id!==movement.id; });
+      recordDeletion("movement",{id:movement.id,label:"pago de «"+due.name+"»"});
       due.date=snapshot.date; due.active=snapshot.active; due.finished=snapshot.finished;
       due.installmentCurrent=snapshot.installmentCurrent;
       due.installmentTotal=snapshot.installmentTotal;
       due.lastPaidFor=snapshot.lastPaidFor;
-      save(); renderAll();
-      toast("Pago deshecho: se quitó el gasto y «"+due.name+"» volvió a como estaba"+
-        (info?(" ("+info.label+", vence el "+fmtDate(snapshot.date)+")"):"")+".");
+      if(save()){ renderAll();
+        toast("Pago deshecho: se quitó el gasto y «"+due.name+"» volvió a como estaba"+
+          (info?(" ("+info.label+", vence el "+fmtDate(snapshot.date)+")"):"")+".");
+      }else{ renderAll(); saveFailedToast("deshacer el pago de «"+due.name+"»"); }
     }
-    if(isLastInstallment){
-      toast("🎉 Última cuota pagada: "+info.label+" de «"+due.name+"» ("+eur(amount)+
-        " desde "+accountName(payAccountId)+"). El plan quedó finalizado y no se genera próximo vencimiento. "+
-        "Si habías creado el aviso en Google Calendar, borrá ese evento: la recurrencia de Google no se corta sola.",
-        false, undoPayment, "Deshacer pago",
-        function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
-    }else if(wasUnique){
-      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
-        ". Si habías creado el aviso en Google Calendar, ya podés borrar ese evento.",
-        false, undoPayment, "Deshacer pago",
-        function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
-    }else if(info){
-      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
-        ". "+info.label+" pagada; próxima: cuota "+(info.current+1)+" de "+info.total+
-        " el "+fmtDate(due.date)+". El número de cuota en Google Calendar no se actualiza solo.",
-        false, undoPayment, "Deshacer pago");
-    }else{
-      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
-        ". Gasto creado en "+due.category+". El aviso recurrente de Google sigue cubriendo el próximo período.",
-        false, undoPayment, "Deshacer pago");
+    var paySuccess=function(){
+      if(isLastInstallment){
+        toast("🎉 Última cuota pagada: "+info.label+" de «"+due.name+"» ("+eur(amount)+
+          " desde "+accountName(payAccountId)+"). El plan quedó finalizado y no se genera próximo vencimiento. "+
+          "Si habías creado el aviso en Google Calendar, borrá ese evento: la recurrencia de Google no se corta sola.",
+          false, undoPayment, "Deshacer pago",
+          function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+      }else if(wasUnique){
+        toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+          ". Si habías creado el aviso en Google Calendar, ya podés borrar ese evento.",
+          false, undoPayment, "Deshacer pago",
+          function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+      }else if(info){
+        toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+          ". "+info.label+" pagada; próxima: cuota "+(info.current+1)+" de "+info.total+
+          " el "+fmtDate(due.date)+". El número de cuota en Google Calendar no se actualiza solo.",
+          false, undoPayment, "Deshacer pago");
+      }else{
+        toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+          ". Gasto creado en "+due.category+". El aviso recurrente de Google sigue cubriendo el próximo período.",
+          false, undoPayment, "Deshacer pago");
+      }
+    };
+    if(save()){ closeSheet(); renderAll(); paySuccess(); }
+    else{ renderAll();
+      sheetSaveError(sheet,"el pago de «"+due.name+"»",function(){
+        closeSheet(); renderAll(); paySuccess();
+      });
     }
   });
 }
@@ -2983,8 +3357,12 @@ function accountsForm(focusId){
     return null;
   }
   function refresh(focus, msg){
-    save(); renderAll(); accountsForm(focus);
-    if(msg) toast(msg);
+    var saved=save(); renderAll(); accountsForm(focus);
+    if(msg){
+      if(saved) toast(msg);
+      else saveFailedToast("el cambio de cuentas («"+msg+"»)");
+    }
+    return saved;
   }
   sheet.querySelectorAll("[data-acct-save]").forEach(function(btn){
     btn.addEventListener("click",function(){
@@ -2995,6 +3373,7 @@ function accountsForm(focusId){
       var err=validName(name,id);
       if(err) return fieldError(sheet,err);
       if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido (ej.: 1.250,50).");
+      if(amountRangeError(initial)) return fieldError(sheet,amountRangeError(initial));
       var acct=accountById(id); if(!acct) return;
       acct.name=name; acct.initialBalance=round2(initial);
       state.movements.forEach(function(m){
@@ -3060,6 +3439,7 @@ function accountsForm(focusId){
     var err=validName(name,null);
     if(err) return fieldError(sheet,err);
     if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido.");
+    if(amountRangeError(initial)) return fieldError(sheet,amountRangeError(initial));
     var acct={id:uid(), name:name, kind:"banco", archived:false, initialBalance:round2(initial)};
     var last=state.accounts[state.accounts.length-1];
     if(last && isCashAccount(last)) state.accounts.splice(state.accounts.length-1,0,acct);
@@ -3074,6 +3454,7 @@ function accountsForm(focusId){
     var err=validName(name,null);
     if(err) return fieldError(sheet,err);
     if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido.");
+    if(amountRangeError(initial)) return fieldError(sheet,amountRangeError(initial));
     var acct={id:"efectivo", name:name, kind:"efectivo", archived:false, initialBalance:round2(initial)};
     if(accountById(acct.id)) acct.id=uid();
     state.accounts.push(acct);
@@ -3188,14 +3569,16 @@ function deleteAccountForm(acct){
   var archiveBtn=sheet.querySelector("[data-del-archive]");
   if(archiveBtn) archiveBtn.addEventListener("click",function(){
     archiveAccountFlow(acct,function(msg){
-      save(); renderAll(); accountsForm(acct.id); toast(msg);
+      var saved=save(); renderAll(); accountsForm(acct.id);
+      if(saved) toast(msg); else saveFailedToast("archivar «"+acct.name+"»");
     });
   });
   var confirmBtn=sheet.querySelector("[data-del-confirm]");
   if(confirmBtn) confirmBtn.addEventListener("click",function(){
     state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
-    save(); renderAll(); accountsForm();
-    toast("Cuenta «"+acct.name+"» eliminada. Quedan "+bankCount()+"/"+MAX_BANKS+" bancos.");
+    var savedDelAcct=save(); renderAll(); accountsForm();
+    if(savedDelAcct) toast("Cuenta «"+acct.name+"» eliminada. Quedan "+bankCount()+"/"+MAX_BANKS+" bancos.");
+    else saveFailedToast("la eliminación de la cuenta «"+acct.name+"»");
   });
   var destSel=sheet.querySelector("#del-dest");
   function updateDestHint(){
@@ -3220,12 +3603,19 @@ function deleteAccountForm(acct){
     var dest=destSel?accountById(destSel.value):null;
     if(!dest||dest.archived||dest.id===acct.id)
       return fieldError(sheet,"Elegí una cuenta destino activa, distinta de la que eliminás.");
+    if(amountRangeError(round2(dest.initialBalance+acct.initialBalance)))
+      return fieldError(sheet,"Al reasignar, el saldo inicial de «"+dest.name+
+        "» quedaría en "+eur(round2(dest.initialBalance+acct.initialBalance))+
+        ", por encima del máximo permitido de "+eur(MAX_AMOUNT)+
+        ". Ajustá los saldos iniciales antes de eliminar la cuenta.");
     var internalRemoved=0;
     state.movements=state.movements.filter(function(m){
       if(m.type==="transferencia" &&
          ((m.accountId===acct.id&&m.toAccountId===dest.id)||
           (m.accountId===dest.id&&m.toAccountId===acct.id))){
-        internalRemoved++; return false;
+        internalRemoved++;
+        recordDeletion("movement",{id:m.id,label:"transferencia interna entre «"+acct.name+"» y «"+dest.name+"»"});
+        return false;
       }
       if(m.accountId===acct.id){ m.accountId=dest.id; m.account=dest.name; }
       if(m.toAccountId===acct.id){ m.toAccountId=dest.id; m.toAccount=dest.name; }
@@ -3239,10 +3629,12 @@ function deleteAccountForm(acct){
     });
     dest.initialBalance=round2(dest.initialBalance+acct.initialBalance);
     state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
-    save(); renderAll(); accountsForm(dest.id);
-    toast("«"+acct.name+"» eliminado: todo pasó a «"+dest.name+
-      "» y el saldo total se conservó ("+eur(totalBalance())+")."+
-      (internalRemoved?(" Se quitaron "+internalRemoved+" transferencia(s) interna(s) entre ambas cuentas."):""));
+    var savedReassign=save(); renderAll(); accountsForm(dest.id);
+    if(savedReassign)
+      toast("«"+acct.name+"» eliminado: todo pasó a «"+dest.name+
+        "» y el saldo total se conservó ("+eur(totalBalance())+")."+
+        (internalRemoved?(" Se quitaron "+internalRemoved+" transferencia(s) interna(s) entre ambas cuentas."):""));
+    else saveFailedToast("la eliminación de «"+acct.name+"» con reasignación a «"+dest.name+"»");
   });
 }
 
@@ -3347,10 +3739,12 @@ function openGoogleForDue(d, isUpdate, force){
   }
   openExternal(googleCalendarUrl(d));
   d.googleStatus="abierto"; /* abierto ≠ guardado: Juan todavía toca Guardar en Google */
-  save(); renderAll();
-  toast(isUpdate
+  var googleSaved=save(); renderAll();
+  var googleMsg=isUpdate
     ? "Se abrió Google Calendar con el evento actualizado: tocá Guardar y borrá el evento anterior de «"+d.name+"» en Google para no duplicar."
-    : "Se abrió Google Calendar con el aviso listo (día anterior, 09:00): tocá Guardar en Google para que quede creado.");
+    : "Se abrió Google Calendar con el aviso listo (día anterior, 09:00): tocá Guardar en Google para que quede creado.";
+  if(googleSaved) toast(googleMsg);
+  else toast(googleMsg+" ⚠ Pero el estado «Google: abierto» no se pudo guardar en el teléfono: revisá el aviso de arriba.",true);
 }
 function openGoogleSearch(name){
   openExternal("https://calendar.google.com/calendar/r/search?q="+encodeURIComponent(name||""));
@@ -3520,13 +3914,14 @@ function download(filename, content, mime){
 }
 function exportJSON(){
   var payload={
-    app:"Casa Tracker", version:4, rev:state.rev||0,
+    app:"Casa Tracker", version:5, rev:state.rev||0,
     exportedAt:new Date().toISOString(), currency:"EUR",
     accounts:state.accounts.map(function(a,i){
       return {id:a.id, name:a.name, kind:a.kind||"banco", archived:!!a.archived,
         order:i, initialBalance:a.initialBalance};
     }),
     movements:state.movements, dues:state.dues, templates:state.templates,
+    deletions:Array.isArray(state.deletions)?state.deletions:[],
     categories:state.categories, budgets:state.budgets, lastBackup:state.lastBackup
   };
   var filename="casa-tracker-backup-"+todayStr()+".json";
@@ -3628,17 +4023,32 @@ function showImportSummary(title, bodyHtml){
   sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
 }
 /* Plan de fusión: nada se pisa en silencio. Registros con el mismo ID
-   y contenido distinto, cuentas con diferencias y presupuestos
-   distintos quedan como conflictos para que Juan elija conservar lo
-   actual o actualizar con lo importado. */
+   y contenido distinto, cuentas con diferencias (nombre, archivado,
+   saldo inicial, tipo banco/Efectivo y orden) y presupuestos distintos
+   quedan como conflictos para que Juan elija conservar lo actual o
+   actualizar con lo importado.
+   Borrados (v14): los backups nuevos traen tombstones (state.deletions).
+   - Borrado en el archivo que acá sigue vivo = conflicto: solo se
+     elimina si Juan elige actualizar con lo importado.
+   - Borrado en esta copia que el archivo trae vivo = conflicto: solo
+     vuelve si Juan elige actualizar con lo importado; si conserva lo
+     actual, no resucita.
+   - Un backup viejo sin tombstones nunca borra nada por ausencia:
+     fusiona como unión, igual que antes. */
 function buildMergePlan(clean){
-  var plan={acctMap:{}, newAccounts:[], accountDiffs:[],
+  var plan={acctMap:{}, newAccounts:[], accountDiffs:[], accountOrder:[], orderChanged:false,
     newMovements:[], updatedMovements:[], newDues:[], updatedDues:[],
     newTemplates:[], updatedTemplates:[],
     categoryAdds:{gasto:[],ingreso:[]}, budgetAdds:{}, budgetConflicts:[],
+    importedDeletions:(clean.deletions||[]).slice(),
+    deletionConflicts:[], /* borrados en el archivo, vivos acá */
+    localDeletionConflicts:[], /* borrados acá, vivos en el archivo */
+    suppressedMovementIds:{}, suppressedDueIds:{}, suppressedTemplateIds:{},
+    suppressedCategories:[], suppressedBudgets:[],
     skipped:[]};
   var nameById={};
   state.accounts.forEach(function(a){ nameById[a.id]=a.name; });
+  var matchedLocalIds=[];
   clean.accounts.forEach(function(a){
     var local=accountById(a.id) ||
       state.accounts.filter(function(x){
@@ -3647,6 +4057,7 @@ function buildMergePlan(clean){
       (a.kind==="efectivo" ? cashAccount() : null);
     if(local){
       plan.acctMap[a.id]=local.id;
+      matchedLocalIds.push(local.id);
       var diffs=[];
       if(local.name!==a.name)
         diffs.push("nombre «"+local.name+"» → «"+a.name+"»");
@@ -3654,13 +4065,72 @@ function buildMergePlan(clean){
         diffs.push(a.archived?"quedaría archivada":"quedaría activa");
       if(round2(local.initialBalance)!==round2(a.initialBalance))
         diffs.push("saldo inicial "+eur(local.initialBalance)+" → "+eur(a.initialBalance));
-      if(diffs.length) plan.accountDiffs.push({local:local, imported:a, diffs:diffs});
+      var localKind=local.kind==="efectivo"?"efectivo":"banco";
+      var importedKind=a.kind==="efectivo"?"efectivo":"banco";
+      var kindBlocked=null;
+      if(localKind!==importedKind){
+        if(importedKind==="efectivo"){
+          var otherCash=state.accounts.some(function(x){
+            return x.id!==local.id && x.kind==="efectivo"; }) ||
+            clean.accounts.some(function(x){
+              return x.id!==a.id && x.kind==="efectivo" && !plan.acctMap[x.id]; });
+          var activeBanksAfter=state.accounts.filter(function(x){
+            return x.kind!=="efectivo" && !x.archived && x.id!==local.id; }).length;
+          if(otherCash)
+            kindBlocked="ya hay una cuenta Efectivo y no puede haber dos";
+          else if(activeBanksAfter<1 && !a.archived)
+            kindBlocked="quedaría sin ningún banco activo";
+          else if(state.accounts.filter(function(x){
+              return x.kind!=="efectivo" && x.id!==local.id; }).length<1)
+            kindBlocked="quedaría sin ningún banco";
+        }else{
+          var banksAfter=bankCount()+1+
+            plan.newAccounts.filter(function(x){return x.kind!=="efectivo";}).length;
+          if(banksAfter>MAX_BANKS)
+            kindBlocked="superaría el máximo de "+MAX_BANKS+" bancos";
+        }
+        diffs.push("tipo "+(localKind==="efectivo"?"Efectivo":"banco")+" → "+
+          (importedKind==="efectivo"?"Efectivo":"banco")+
+          (kindBlocked
+            ? " (⚠ este cambio de tipo no se puede aplicar: "+kindBlocked+
+              "; se conserva el tipo actual y no se pierde saldo ni historial)"
+            : ""));
+      }
+      if(diffs.length) plan.accountDiffs.push({local:local, imported:a, diffs:diffs,
+        kindBlocked:kindBlocked});
     }else{
       plan.acctMap[a.id]=a.id;
       plan.newAccounts.push(a);
       nameById[a.id]=a.name;
     }
   });
+  /* Orden de cuentas: se compara el orden relativo de las cuentas que
+     están en ambos lados. Si difiere, es un conflicto más; al elegir
+     lo importado, las cuentas del archivo quedan en su orden y las que
+     solo existen acá quedan al final, en su orden actual. */
+  plan.accountOrder=clean.accounts.map(function(a){ return plan.acctMap[a.id]; });
+  var localMatchedOrder=state.accounts.filter(function(a){
+    return matchedLocalIds.indexOf(a.id)>-1;
+  }).map(function(a){ return a.id; });
+  var importedMatchedOrder=clean.accounts.filter(function(a){
+    return matchedLocalIds.indexOf(plan.acctMap[a.id])>-1;
+  }).map(function(a){ return plan.acctMap[a.id]; });
+  plan.orderChanged=JSON.stringify(localMatchedOrder)!==JSON.stringify(importedMatchedOrder);
+  if(plan.orderChanged){
+    importedMatchedOrder.forEach(function(localId, idx){
+      var localIdx=localMatchedOrder.indexOf(localId);
+      if(localIdx===idx) return;
+      var entry=plan.accountDiffs.filter(function(u){ return u.local.id===localId; })[0];
+      var local=accountById(localId);
+      var imported=clean.accounts.filter(function(a){
+        return plan.acctMap[a.id]===localId; })[0];
+      var txt="orden: posición "+(localIdx+1)+" acá → posición "+(idx+1)+
+        " en el archivo (las cuentas que solo están acá quedan al final)";
+      if(entry) entry.diffs.push(txt);
+      else if(local&&imported)
+        plan.accountDiffs.push({local:local, imported:imported, diffs:[txt], kindBlocked:null});
+    });
+  }
   function remap(rec){
     if(plan.acctMap[rec.accountId]){
       rec.accountId=plan.acctMap[rec.accountId];
@@ -3720,35 +4190,174 @@ function buildMergePlan(clean){
       plan.budgetConflicts.push({category:canon, local:state.budgets[canon],
         imported:clean.budgets[c]});
   });
+  /* --- Borrados: detectar conflictos en ambos sentidos --- */
+  function localTargetExists(d){
+    if(d.kind==="movement") return state.movements.some(function(m){return m.id===d.id;});
+    if(d.kind==="due") return state.dues.some(function(x){return x.id===d.id;});
+    if(d.kind==="template") return state.templates.some(function(x){return x.id===d.id;});
+    if(d.kind==="category"){
+      return state.categories[d.type].some(function(c){
+          return normalizeName(c)===normalizeName(d.name); }) ||
+        categoryUsage(d.type, d.name).total>0 ||
+        (d.type==="gasto" && Object.keys(state.budgets).some(function(c){
+          return normalizeName(c)===normalizeName(d.name); }));
+    }
+    if(d.kind==="budget") return Object.keys(state.budgets).some(function(c){
+      return normalizeName(c)===normalizeName(d.category); });
+    return false;
+  }
+  plan.importedDeletions.forEach(function(d){
+    if(localTargetExists(d)) plan.deletionConflicts.push(d);
+  });
+  var localDeletions=Array.isArray(state.deletions)?state.deletions:[];
+  localDeletions.forEach(function(d){
+    if(d.kind==="movement"){
+      var m=plan.newMovements.filter(function(x){return x.id===d.id;})[0];
+      if(m){ plan.suppressedMovementIds[d.id]=1;
+        plan.localDeletionConflicts.push({deletion:d,
+          label:"movimiento «"+(m.desc||m.category)+"» de "+eur(m.amount)+" del "+fmtDate(m.date)}); }
+    }else if(d.kind==="due"){
+      var due=plan.newDues.filter(function(x){return x.id===d.id;})[0];
+      if(due){ plan.suppressedDueIds[d.id]=1;
+        plan.localDeletionConflicts.push({deletion:d,label:"vencimiento «"+due.name+"»"}); }
+    }else if(d.kind==="template"){
+      var tpl=plan.newTemplates.filter(function(x){return x.id===d.id;})[0];
+      if(tpl){ plan.suppressedTemplateIds[d.id]=1;
+        plan.localDeletionConflicts.push({deletion:d,label:"frecuente «"+tpl.name+"»"}); }
+    }else if(d.kind==="category"){
+      var inAdds=plan.categoryAdds[d.type].some(function(c){
+        return normalizeName(c)===normalizeName(d.name); });
+      var usedByNew=
+        plan.newMovements.some(function(x){return x.type===d.type&&
+          normalizeName(x.category)===normalizeName(d.name);}) ||
+        (d.type==="gasto"&&plan.newDues.some(function(x){
+          return normalizeName(x.category)===normalizeName(d.name);})) ||
+        plan.newTemplates.some(function(x){return x.type===d.type&&
+          normalizeName(x.category)===normalizeName(d.name);});
+      if(inAdds||usedByNew){
+        plan.suppressedCategories.push(d);
+        plan.localDeletionConflicts.push({deletion:d,
+          label:"categoría «"+d.name+"»"+(d.replacement?(" (acá pasó a «"+d.replacement+"»)"):"")});
+      }
+    }else if(d.kind==="budget"){
+      var budgetKey=Object.keys(plan.budgetAdds).filter(function(c){
+        return normalizeName(c)===normalizeName(d.category); })[0];
+      if(budgetKey){
+        plan.suppressedBudgets.push({deletion:d, key:budgetKey});
+        plan.localDeletionConflicts.push({deletion:d,
+          label:"presupuesto de «"+d.category+"» ("+eur(plan.budgetAdds[budgetKey])+")"});
+      }
+    }
+  });
   return plan;
 }
+function applyCategoryDeletion(d){
+  /* Borra la categoría reasignando lo que la usa a su reemplazo (o a la
+     categoría base de reserva), y mueve o borra su presupuesto. */
+  var type=d.type, oldCat=d.name;
+  var dest=d.replacement ||
+    (type==="ingreso"?"Otros ingresos":"Otros gastos");
+  var canonicalOld=state.categories[type].filter(function(c){
+    return normalizeName(c)===normalizeName(oldCat); })[0]||oldCat;
+  if(normalizeName(dest)===normalizeName(canonicalOld))
+    dest=(type==="ingreso"?"Otros ingresos":"Otros gastos");
+  if(!state.categories[type].some(function(c){
+      return normalizeName(c)===normalizeName(dest); }))
+    state.categories[type].push(dest);
+  var canonicalDest=state.categories[type].filter(function(c){
+    return normalizeName(c)===normalizeName(dest); })[0];
+  state.movements.forEach(function(m){
+    if(m.type===type && normalizeName(m.category)===normalizeName(canonicalOld))
+      m.category=canonicalDest;
+  });
+  if(type==="gasto") state.dues.forEach(function(x){
+    if(normalizeName(x.category)===normalizeName(canonicalOld)) x.category=canonicalDest;
+  });
+  state.templates.forEach(function(t){
+    if(t.type===type && normalizeName(t.category)===normalizeName(canonicalOld))
+      t.category=canonicalDest;
+  });
+  if(type==="gasto"){
+    var budgetKey=Object.keys(state.budgets).filter(function(c){
+      return normalizeName(c)===normalizeName(canonicalOld); })[0];
+    if(budgetKey){
+      if(d.replacement){
+        var merged=round2((state.budgets[canonicalDest]||0)+state.budgets[budgetKey]);
+        state.budgets[canonicalDest]=Math.min(MAX_AMOUNT,merged);
+      }
+      delete state.budgets[budgetKey];
+    }
+  }
+  state.categories[type]=state.categories[type].filter(function(c){
+    return normalizeName(c)!==normalizeName(canonicalOld); });
+  if(ui.filterCat && normalizeName(ui.filterCat)===normalizeName(canonicalOld))
+    ui.filterCat=canonicalDest;
+}
 function applyMergePlan(plan, mode){
-  var summary={addedM:plan.newMovements.length, addedD:plan.newDues.length,
-    addedT:plan.newTemplates.length, updatedM:0, updatedD:0, updatedT:0,
+  var importedMode=mode==="imported";
+  var newMovements=importedMode?plan.newMovements
+    :plan.newMovements.filter(function(m){return !plan.suppressedMovementIds[m.id];});
+  var newDues=importedMode?plan.newDues
+    :plan.newDues.filter(function(d){return !plan.suppressedDueIds[d.id];});
+  var newTemplates=importedMode?plan.newTemplates
+    :plan.newTemplates.filter(function(t){return !plan.suppressedTemplateIds[t.id];});
+  var summary={addedM:newMovements.length, addedD:newDues.length,
+    addedT:newTemplates.length, updatedM:0, updatedD:0, updatedT:0,
     accountsAdded:plan.newAccounts.length, accountsUpdated:0,
-    budgetsAdded:Object.keys(plan.budgetAdds).length, budgetsUpdated:0,
-    categoriesAdded:plan.categoryAdds.gasto.length+plan.categoryAdds.ingreso.length,
+    budgetsAdded:0, budgetsUpdated:0, categoriesAdded:0,
+    deletedM:0, deletedD:0, deletedT:0, deletedCategories:0, deletedBudgets:0,
+    suppressed:0, restored:0, kindSkipped:[],
     skipped:plan.skipped.length, conflictsKept:0};
   plan.newAccounts.forEach(function(a){
     state.accounts.push({id:a.id, name:a.name, kind:a.kind||"banco",
       archived:!!a.archived, initialBalance:a.initialBalance});
   });
+  /* Categorías borradas acá que el archivo trae: si se conserva lo
+     actual, no vuelven y lo nuevo que las usaba pasa al reemplazo. */
+  var suppressedCatKeys={};
+  if(!importedMode){
+    plan.suppressedCategories.forEach(function(d){
+      suppressedCatKeys[d.type+"|"+normalizeName(d.name)]=d;
+    });
+    function remapSuppressedCat(type, rec){
+      var d=suppressedCatKeys[type+"|"+normalizeName(rec.category)];
+      if(!d) return;
+      rec.category=d.replacement ||
+        (type==="ingreso"?"Otros ingresos":"Otros gastos");
+    }
+    newMovements.forEach(function(m){
+      if(m.type==="gasto"||m.type==="ingreso") remapSuppressedCat(m.type,m); });
+    newDues.forEach(function(d){ remapSuppressedCat("gasto",d); });
+    newTemplates.forEach(function(t){ remapSuppressedCat(t.type,t); });
+    summary.suppressed+=
+      (plan.newMovements.length-newMovements.length)+
+      (plan.newDues.length-newDues.length)+
+      (plan.newTemplates.length-newTemplates.length)+
+      plan.suppressedCategories.length+plan.suppressedBudgets.length;
+  }else{
+    summary.restored=plan.localDeletionConflicts.length;
+  }
   ["gasto","ingreso"].forEach(function(k){
     plan.categoryAdds[k].forEach(function(c){
+      if(!importedMode && suppressedCatKeys[k+"|"+normalizeName(c)]) return;
       if(!state.categories[k].some(function(x){
         return normalizeName(x)===normalizeName(c);
-      })) state.categories[k].push(c);
+      })){ state.categories[k].push(c); summary.categoriesAdded++; }
     });
   });
-  plan.newMovements.forEach(function(m){ state.movements.push(m); });
-  plan.newDues.forEach(function(d){ state.dues.push(d); });
-  plan.newTemplates.forEach(function(t){ state.templates.push(t); });
+  newMovements.forEach(function(m){ state.movements.push(m); });
+  newDues.forEach(function(d){ state.dues.push(d); });
+  newTemplates.forEach(function(t){ state.templates.push(t); });
+  var suppressedBudgetKeys={};
+  plan.suppressedBudgets.forEach(function(x){ suppressedBudgetKeys[x.key]=1; });
   Object.keys(plan.budgetAdds).forEach(function(c){
-    if(!(c in state.budgets)) state.budgets[c]=plan.budgetAdds[c];
+    if(!importedMode && suppressedBudgetKeys[c]) return;
+    if(!(c in state.budgets)){ state.budgets[c]=plan.budgetAdds[c]; summary.budgetsAdded++; }
   });
   var conflictCount=plan.updatedMovements.length+plan.updatedDues.length+
-    plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length;
-  if(mode==="imported"){
+    plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length+
+    plan.deletionConflicts.length+plan.localDeletionConflicts.length;
+  if(importedMode){
     plan.updatedMovements.forEach(function(u){
       MOV_FIELDS.forEach(function(f){ u.local[f]=u.imported[f]; });
       u.local.account=accountName(u.local.accountId);
@@ -3775,6 +4384,14 @@ function applyMergePlan(plan, mode){
       if(!nameClash) u.local.name=u.imported.name;
       u.local.archived=!!u.imported.archived;
       u.local.initialBalance=u.imported.initialBalance;
+      var importedKind=u.imported.kind==="efectivo"?"efectivo":"banco";
+      if((u.local.kind==="efectivo"?"efectivo":"banco")!==importedKind){
+        if(u.kindBlocked){
+          summary.kindSkipped.push("«"+u.local.name+"»: "+u.kindBlocked);
+        }else{
+          u.local.kind=importedKind;
+        }
+      }
       state.movements.forEach(function(m){
         if(m.accountId===u.local.id) m.account=u.local.name;
         if(m.toAccountId===u.local.id) m.toAccount=u.local.name;
@@ -3787,13 +4404,68 @@ function applyMergePlan(plan, mode){
       });
       summary.accountsUpdated++;
     });
+    if(plan.orderChanged){
+      var ordered=plan.accountOrder.map(function(id){ return accountById(id); })
+        .filter(function(a){ return !!a; });
+      var rest=state.accounts.filter(function(a){ return ordered.indexOf(a)===-1; });
+      state.accounts=ordered.concat(rest);
+    }
     plan.budgetConflicts.forEach(function(b){
       state.budgets[b.category]=b.imported;
       summary.budgetsUpdated++;
     });
+    /* Borrados del archivo: se aplican recién con esta elección. */
+    plan.deletionConflicts.forEach(function(d){
+      if(d.kind==="movement"){
+        var beforeM=state.movements.length;
+        state.movements=state.movements.filter(function(m){return m.id!==d.id;});
+        if(state.movements.length<beforeM) summary.deletedM++;
+      }else if(d.kind==="due"){
+        var beforeD=state.dues.length;
+        state.dues=state.dues.filter(function(x){return x.id!==d.id;});
+        if(state.dues.length<beforeD) summary.deletedD++;
+      }else if(d.kind==="template"){
+        var beforeT=state.templates.length;
+        state.templates=state.templates.filter(function(x){return x.id!==d.id;});
+        if(state.templates.length<beforeT) summary.deletedT++;
+      }else if(d.kind==="category"){
+        applyCategoryDeletion(d); summary.deletedCategories++;
+      }else if(d.kind==="budget"){
+        var key=Object.keys(state.budgets).filter(function(c){
+          return normalizeName(c)===normalizeName(d.category); })[0];
+        if(key){ delete state.budgets[key]; summary.deletedBudgets++; }
+      }
+    });
   }else{
     summary.conflictsKept=conflictCount;
   }
+  /* Tombstones resultantes: unión de ambos lados, salvo los que la
+     elección de Juan dejó sin efecto (conservar lo actual frente a un
+     borrado del archivo, o restaurar lo borrado acá). Así el próximo
+     backup sigue propagando los borrados vigentes. */
+  var overridden={};
+  if(importedMode){
+    plan.localDeletionConflicts.forEach(function(x){
+      overridden[deletionKey(x.deletion)]=1; });
+  }else{
+    plan.deletionConflicts.forEach(function(d){ overridden[deletionKey(d)]=1; });
+  }
+  var mergedDeletions={}, mergedList=[];
+  (Array.isArray(state.deletions)?state.deletions:[])
+    .concat(plan.importedDeletions||[])
+    .forEach(function(d){
+      var key=deletionKey(d);
+      if(overridden[key]) return;
+      if(mergedDeletions[key]){
+        var prev=mergedList[mergedDeletions[key]-1];
+        if(Date.parse(d.deletedAt||0)>Date.parse(prev.deletedAt||0))
+          mergedList[mergedDeletions[key]-1]=d;
+        return;
+      }
+      mergedDeletions[key]=mergedList.length+1;
+      mergedList.push(d);
+    });
+  state.deletions=mergedList.slice(-5000);
   /* El resultado de fusionar no coincide con ningún archivo: el
      último backup deja de valer hasta exportar uno nuevo. */
   state.lastBackup=null;
@@ -3819,7 +4491,10 @@ function handleImportFile(file){
       "<h3>Importar backup</h3>"+
       '<div class="sheet-sub">El archivo trae <b>'+clean.movements.length+" movimientos</b>, <b>"+
       clean.dues.length+" vencimientos</b>"+
-      (clean.templates.length?(", <b>"+clean.templates.length+" frecuente(s)</b>"):"")+" y <b>"+
+      (clean.templates.length?(", <b>"+clean.templates.length+" frecuente(s)</b>"):"")+
+      ((clean.deletions&&clean.deletions.length)
+        ? (", <b>"+clean.deletions.length+" borrado(s) registrado(s)</b> para propagar al fusionar") : "")+
+      " y <b>"+
       bankTotal+"/"+MAX_BANKS+" bancos</b>"+
       (clean.accounts.some(function(a){return a.kind==="efectivo";})?" + Efectivo":"")+
       " ("+clean.accounts.filter(function(a){return a.archived;}).length+" cuenta(s) archivada(s))"+
@@ -3844,8 +4519,9 @@ function handleImportFile(file){
           if(exp && !isNaN(Date.parse(exp))) state.lastBackup=exp;
           var repLines=sanitizeReportLines(pendingImportMeta&&pendingImportMeta.report);
           pendingImport=null; pendingImportMeta=null;
-          save(); closeSheet(); renderAll();
-          showImportSummary("Backup importado",
+          var replaceSaved=save(); closeSheet(); renderAll();
+          showImportSummary(replaceSaved?"Backup importado":"⚠ Importado en pantalla, pero NO guardado",
+            (replaceSaved?"":"<b>"+esc(saveFailedMessage("el backup importado"))+"</b><br><br>")+
             "Se reemplazaron todos los datos por los del archivo: <b>"+
             state.movements.length+" movimientos</b>, <b>"+state.dues.length+
             " vencimientos</b>, <b>"+bankCount()+"/"+MAX_BANKS+" bancos</b>"+
@@ -3861,7 +4537,8 @@ function handleImportFile(file){
         /* Fusionar: primero el plan con conflictos, después aplicar. */
         var plan=buildMergePlan(pendingImport);
         var conflicts=plan.updatedMovements.length+plan.updatedDues.length+
-          plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length;
+          plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length+
+          plan.deletionConflicts.length+plan.localDeletionConflicts.length;
         var detail=[];
         detail.push("Nuevos: <b>"+plan.newMovements.length+" movimiento(s)</b>, <b>"+
           plan.newDues.length+" vencimiento(s)</b>, <b>"+plan.newTemplates.length+
@@ -3888,6 +4565,27 @@ function handleImportFile(file){
           });
           detail.push(conflictLines.map(function(l){ return "• "+l; }).join("<br>"));
         }
+        if(plan.deletionConflicts.length){
+          detail.push("<b>Borrados en el archivo ("+plan.deletionConflicts.length+"):</b> "+
+            "esto se eliminó en la otra copia y acá sigue vivo. Si actualizás con lo importado, se elimina acá; "+
+            "si conservás lo actual, queda y el borrado no se propaga:<br>"+
+            plan.deletionConflicts.slice(0,8).map(function(d){
+              return "• "+esc(deletionLabel(d)); }).join("<br>")+
+            (plan.deletionConflicts.length>8
+              ? "<br>• y "+(plan.deletionConflicts.length-8)+" borrado(s) más" : ""));
+        }
+        if(plan.localDeletionConflicts.length){
+          detail.push("<b>Borrados en esta copia ("+plan.localDeletionConflicts.length+"):</b> "+
+            "esto se eliminó acá pero el archivo lo trae vivo. Si conservás lo actual, no vuelve; "+
+            "si actualizás con lo importado, se restaura:<br>"+
+            plan.localDeletionConflicts.slice(0,8).map(function(x){
+              return "• "+esc(x.label); }).join("<br>")+
+            (plan.localDeletionConflicts.length>8
+              ? "<br>• y "+(plan.localDeletionConflicts.length-8)+" más" : ""));
+        }
+        if(!plan.importedDeletions.length)
+          detail.push("El archivo no trae borrados registrados (backup anterior a la Versión 14 o sin eliminaciones): "+
+            "fusionar no borra nada por el solo hecho de que algo falte en el archivo.");
         detail.push("Al fusionar, el aviso de backup vuelve a cero: el resultado no coincide con ningún archivo, así que conviene exportar un backup nuevo.");
         var mergeSheet=openSheet(
           "<h3>Fusionar backup</h3>"+
@@ -3907,8 +4605,9 @@ function handleImportFile(file){
             var summary=applyMergePlan(plan, mergeMode);
             var repLines2=sanitizeReportLines(pendingImportMeta&&pendingImportMeta.report);
             pendingImport=null; pendingImportMeta=null;
-            save(); closeSheet(); renderAll();
-            showImportSummary("Fusión lista",
+            var mergeSaved=save(); closeSheet(); renderAll();
+            showImportSummary(mergeSaved?"Fusión lista":"⚠ Fusión en pantalla, pero NO guardada",
+              (mergeSaved?"":"<b>"+esc(saveFailedMessage("la fusión"))+"</b><br><br>")+
               "Agregados: <b>"+summary.addedM+" movimiento(s)</b>, <b>"+summary.addedD+
               " vencimiento(s)</b>, <b>"+summary.addedT+" frecuente(s)</b>, <b>"+
               summary.accountsAdded+" cuenta(s)</b>, <b>"+summary.categoriesAdded+
@@ -3916,6 +4615,18 @@ function handleImportFile(file){
               "Actualizados con lo importado: <b>"+(summary.updatedM+summary.updatedD+summary.updatedT)+
               " registro(s)</b>, <b>"+summary.accountsUpdated+" cuenta(s)</b>, <b>"+
               summary.budgetsUpdated+" presupuesto(s)</b>.<br>"+
+              "Borrados propagados desde el archivo: <b>"+
+              (summary.deletedM+summary.deletedD+summary.deletedT+
+               summary.deletedCategories+summary.deletedBudgets)+"</b> ("+
+              summary.deletedM+" movimiento(s), "+summary.deletedD+" vencimiento(s), "+
+              summary.deletedT+" frecuente(s), "+summary.deletedCategories+
+              " categoría(s), "+summary.deletedBudgets+" presupuesto(s)).<br>"+
+              (summary.suppressed
+                ? "No resucitaron por estar borrados en esta copia: <b>"+summary.suppressed+"</b>.<br>" : "")+
+              (summary.restored
+                ? "Restaurados desde el archivo pese a estar borrados acá: <b>"+summary.restored+"</b>.<br>" : "")+
+              (summary.kindSkipped.length
+                ? "⚠ Cambios de tipo de cuenta no aplicados: "+summary.kindSkipped.map(esc).join("; ")+".<br>" : "")+
               "Conflictos conservados como estaban: <b>"+summary.conflictsKept+"</b>. "+
               "Omitidos: <b>"+summary.skipped+"</b>.<br>"+
               "Quedan <b>"+bankCount()+"/"+MAX_BANKS+" bancos</b>"+
@@ -3994,6 +4705,7 @@ document.addEventListener("click",function(e){
   else if(action==="alert-export") exportJSON();
   else if(action==="alert-overwrite"){
     if(save(true)){ renderAll(); toast("Se sobrescribió lo guardado con los datos de esta copia."); }
+    else{ renderAll(); saveFailedToast("la sobrescritura de los datos guardados"); }
   }
   else if(action==="alert-reload"){
     var rawNow=null;
@@ -4074,14 +4786,12 @@ document.addEventListener("click",function(e){
         var dueSnapshot=(plan.linked && plan.due)
           ? applyDuePaymentRevert(mov, plan.due) : null;
         var idx=state.movements.indexOf(mov);
-        state.movements.splice(idx,1); save(); renderAll();
-        toast(dueSnapshot
-          ? "Pago eliminado y vencimiento «"+plan.due.name+"» revertido: vence el "+
-            fmtDate(plan.due.date)+
-            (mov.installmentTotal
-              ? (" (cuota "+mov.installmentCurrent+" de "+mov.installmentTotal+")") : "")+"."
-          : "Movimiento eliminado.", false, function(){
+        state.movements.splice(idx,1);
+        recordDeletion("movement",{id:mov.id,
+          label:"movimiento «"+(mov.desc||mov.category)+"» de "+eur(mov.amount)+" del "+fmtDate(mov.date)});
+        var undoMov=function(){
           state.movements.splice(Math.min(idx,state.movements.length),0,mov);
+          clearDeletion("movement",{id:mov.id});
           if(dueSnapshot && plan.due){
             plan.due.date=dueSnapshot.date;
             plan.due.active=dueSnapshot.active;
@@ -4091,11 +4801,22 @@ document.addEventListener("click",function(e){
             plan.due.lastPaidFor=dueSnapshot.lastPaidFor;
             plan.due.googleStatus=dueSnapshot.googleStatus;
           }
-          save(); renderAll();
+          if(save()){ renderAll();
+            toast(dueSnapshot
+              ? "Pago recuperado y vencimiento «"+plan.due.name+"» como estaba."
+              : "Movimiento recuperado.");
+          }else{ renderAll(); saveFailedToast("la recuperación del movimiento"); }
+        };
+        if(save()){ renderAll();
           toast(dueSnapshot
-            ? "Pago recuperado y vencimiento «"+plan.due.name+"» como estaba."
-            : "Movimiento recuperado.");
-        });
+            ? "Pago eliminado y vencimiento «"+plan.due.name+"» revertido: vence el "+
+              fmtDate(plan.due.date)+
+              (mov.installmentTotal
+                ? (" (cuota "+mov.installmentCurrent+" de "+mov.installmentTotal+")") : "")+"."
+            : "Movimiento eliminado.", false, undoMov);
+        }else{ renderAll();
+          saveFailedToast("la eliminación del movimiento", undoMov);
+        }
       });
   }
   else if(action==="filter-type"){ ui.filterType=el.getAttribute("data-value"); renderMovimientos(); }
@@ -4114,7 +4835,11 @@ document.addEventListener("click",function(e){
     }
     td.active=!td.active;
     if(td.active) td.googleStatus="pendiente";
-    save(); renderAll();
+    if(!save()){ renderAll();
+      saveFailedToast((td.active?"la activación":"la desactivación")+" de «"+td.name+"»");
+      return;
+    }
+    renderAll();
     if(td.active){
       toast("Vencimiento «"+td.name+"» activado. Google: pendiente.",
         false, function(){ openGoogleForDue(td,false); }, "Agregar a Google Calendar");
@@ -4130,11 +4855,20 @@ document.addEventListener("click",function(e){
       "El evento en Google Calendar <b>no se borra solo</b>: borralo también ahí.",
       "Sí, eliminar", true, function(){
         var idx=state.dues.indexOf(dd);
-        state.dues.splice(idx,1); save(); renderAll();
-        toast("Vencimiento eliminado. Borrá también el evento en Google Calendar.", false, function(){
+        state.dues.splice(idx,1);
+        recordDeletion("due",{id:dd.id,label:"vencimiento «"+dd.name+"»"});
+        var undoDue=function(){
           state.dues.splice(Math.min(idx,state.dues.length),0,dd);
-          save(); renderAll(); toast("Vencimiento recuperado.");
-        }, "Deshacer", function(){ openGoogleSearch(dd.name); }, "Abrir Google Calendar");
+          clearDeletion("due",{id:dd.id});
+          if(save()){ renderAll(); toast("Vencimiento recuperado."); }
+          else{ renderAll(); saveFailedToast("la recuperación del vencimiento"); }
+        };
+        if(save()){ renderAll();
+          toast("Vencimiento eliminado. Borrá también el evento en Google Calendar.", false, undoDue,
+            "Deshacer", function(){ openGoogleSearch(dd.name); }, "Abrir Google Calendar");
+        }else{ renderAll();
+          saveFailedToast("la eliminación del vencimiento «"+dd.name+"»", undoDue);
+        }
       });
   }
   else if(action==="export-ics-all") exportDuesICS(activeDues(), "casa-tracker-vencimientos.ics");
@@ -4167,8 +4901,10 @@ document.addEventListener("click",function(e){
       return normalizeName(c)===normalizeName(name);
     });
     if(exists){ toast("Esa categoría ya existe (sin importar mayúsculas ni acentos).",true); return; }
-    state.categories[type].push(name); save(); renderAll();
-    toast("Categoría «"+name+"» agregada.");
+    state.categories[type].push(name);
+    clearDeletion("category",{type:type,name:name});
+    if(save()){ renderAll(); toast("Categoría «"+name+"» agregada."); }
+    else{ renderAll(); saveFailedToast("la categoría «"+name+"»"); }
   }
   else if(action==="wipe"){
     var sheet=openSheet(
@@ -4187,8 +4923,14 @@ document.addEventListener("click",function(e){
         return fieldError(sheet,"Escribí BORRAR en mayúsculas para confirmar.");
       }
       state=defaultState(); corruptRecovered=false;
-      save(); closeSheet(); renderAll();
-      toast("Datos borrados. Casa Tracker arrancó limpia.");
+      if(save()){ closeSheet(); renderAll();
+        toast("Datos borrados. Casa Tracker arrancó limpia.");
+      }else{ renderAll();
+        sheetSaveError(sheet,"el borrado de todos los datos",function(){
+          closeSheet(); renderAll();
+          toast("Datos borrados. Casa Tracker arrancó limpia.");
+        });
+      }
     });
   }
 });
@@ -4197,8 +4939,120 @@ document.getElementById("import-file").addEventListener("change",function(e){
   e.target.value="";
 });
 
+/* ---------- Actualización PWA (v14) ----------
+   El service worker vive fuera de este HTML (sw.js, publicado junto a
+   la app en GitHub Pages). Acá queda el registro sin depender de la
+   caché HTTP (updateViaCache:"none": el navegador busca sw.js fresco,
+   no espera los ~10 minutos de caché), la búsqueda de actualización al
+   cargar y al volver a la app, y el aviso dentro de la app cuando hay
+   una versión nueva esperando. Nunca recarga solo ni en medio de un
+   formulario: Juan toca "Recargar ahora" cuando es seguro. Los datos
+   locales no se tocan al actualizar. */
+var swRegistration=null;
+var swWaitingWorker=null;
+var swUpdateReady=false;
+var swReloadRequested=false;
+var swLastCheck=0;
+function showAppUpdateNotice(){
+  swUpdateReady=true;
+  var root=document.getElementById("update-root");
+  if(!root) return;
+  root.innerHTML='<div class="update-box"><b>🔄 Hay una versión nueva de Casa Tracker lista.</b> '+
+    'Tus datos no se pierden al actualizar. '+
+    'Si estás cargando un formulario, guardalo o cerralo primero y después recargá.'+
+    '<div class="btn-stack">'+
+    '<button type="button" class="btn teal" data-update-reload>↻ Recargar ahora</button>'+
+    '<button type="button" class="btn ghost" data-update-later>Después</button>'+
+    "</div></div>";
+  root.querySelector("[data-update-later]").addEventListener("click",function(){
+    root.innerHTML="";
+  });
+  root.querySelector("[data-update-reload]").addEventListener("click",function(){
+    if(document.querySelector(".overlay")){
+      toast("Primero guardá o cerrá el formulario abierto; después tocá «Recargar ahora». No se recargó nada.",true);
+      return;
+    }
+    if(saveError||saveBlockedExternal){
+      toast("Hay cambios sin guardar: resolvé el aviso de guardado (exportar backup o reintentar) antes de recargar. No se recargó nada.",true);
+      return;
+    }
+    swReloadRequested=true;
+    if(swWaitingWorker){
+      try{ swWaitingWorker.postMessage({type:"SKIP_WAITING"}); }catch(e){}
+      /* Si el service worker no responde al mensaje, recargar igual:
+         Juan ya eligió actualizar y el aviso volverá si sigue vieja. */
+      setTimeout(function(){ if(swReloadRequested) window.location.reload(); },2000);
+    }else{
+      window.location.reload();
+    }
+  });
+}
+function checkForAppUpdate(force){
+  if(!swRegistration || !swRegistration.update) return Promise.resolve(false);
+  var now=Date.now();
+  if(!force && now-swLastCheck<60000) return Promise.resolve(false);
+  swLastCheck=now;
+  return swRegistration.update().then(function(){
+    if(swRegistration.waiting && navigator.serviceWorker.controller){
+      swWaitingWorker=swRegistration.waiting;
+      showAppUpdateNotice();
+    }
+    return true;
+  }).catch(function(){ return false; });
+}
+function registerServiceWorker(){
+  if(!("serviceWorker" in navigator)) return Promise.resolve(null);
+  if(location.protocol!=="https:" && location.protocol!=="http:")
+    return Promise.resolve(null);
+  /* Dentro de un iframe ajeno (p. ej. la vista previa de Muse) no hay
+     sw.js propio: no registrar. En la PWA instalada / GitHub Pages la
+     app va en ventana propia, o trae manifest. */
+  var hasManifest=!!document.querySelector('link[rel="manifest"]');
+  var topLevel=true;
+  try{ topLevel=window.top===window.self; }catch(e){ topLevel=false; }
+  if(!topLevel && !hasManifest) return Promise.resolve(null);
+  var hadController=!!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange",function(){
+    if(swReloadRequested){ window.location.reload(); return; }
+    if(hadController) showAppUpdateNotice();
+    hadController=true;
+  });
+  function onRegistered(registration){
+    swRegistration=registration;
+    if(registration.waiting && navigator.serviceWorker.controller){
+      swWaitingWorker=registration.waiting;
+      showAppUpdateNotice();
+    }
+    registration.addEventListener("updatefound",function(){
+      var installing=registration.installing;
+      if(!installing) return;
+      installing.addEventListener("statechange",function(){
+        if(installing.state==="installed" && navigator.serviceWorker.controller){
+          swWaitingWorker=registration.waiting||installing;
+          showAppUpdateNotice();
+        }
+      });
+    });
+    checkForAppUpdate(true);
+    return registration;
+  }
+  return navigator.serviceWorker.register("sw.js",{updateViaCache:"none"})
+    .then(onRegistered)
+    .catch(function(){
+      /* Navegador viejo sin updateViaCache: registrar igual. */
+      return navigator.serviceWorker.register("sw.js")
+        .then(onRegistered)
+        .catch(function(){ return null; });
+    });
+}
+document.addEventListener("visibilitychange",function(){
+  if(document.visibilityState==="visible") checkForAppUpdate(false);
+});
+window.addEventListener("focus",function(){ checkForAppUpdate(false); });
+
 /* ---------- Arranque ---------- */
 renderAll();
+registerServiceWorker();
 if(corruptRecovered){
   toast("Los datos guardados estaban dañados; la app arrancó limpia. Importá tu backup desde Backup.", true);
 }
@@ -4230,15 +5084,19 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   csvTextCell:csvTextCell, icsNeedsExplicit:icsNeedsExplicit,
   googleRecurImperfect:googleRecurImperfect, sanitizeReportLines:sanitizeReportLines,
   getSaveFlags:function(){ return {saveError:saveError, saveBlockedExternal:saveBlockedExternal}; },
+  APP_VERSION:APP_VERSION, MAX_AMOUNT:MAX_AMOUNT, MIN_YEAR:MIN_YEAR, MAX_YEAR:MAX_YEAR,
+  amountRangeError:amountRangeError, dateRangeError:dateRangeError,
+  deriveAnchorDay:deriveAnchorDay,
+  recordDeletion:recordDeletion, clearDeletion:clearDeletion,
+  deletionKey:deletionKey, deletionLabel:deletionLabel,
+  registerServiceWorker:registerServiceWorker,
+  checkForAppUpdate:checkForAppUpdate,
+  showAppUpdateNotice:showAppUpdateNotice,
+  getUpdateState:function(){ return {ready:swUpdateReady,
+    hasRegistration:!!swRegistration, hasWaiting:!!swWaitingWorker}; },
+  renderAll:renderAll,
   getState:function(){ return state; },
   getUi:function(){ return ui; }};
-</script>
-<script>
-if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-  window.addEventListener("load", function () {
-    navigator.serviceWorker.register("sw.js").catch(function () {});
-  });
-}
 </script>
 </body>
 </html>
