@@ -106,6 +106,8 @@
   }
   .icon-btn.danger{color:var(--red)}
   .pay-btn{background:var(--green);color:#fff;border:none;border-radius:10px;padding:10px 14px;font-weight:bold;min-height:42px;flex:0 0 auto}
+  .cal-btn{background:var(--teal-soft);color:var(--teal-dark);border:1.5px solid var(--teal);border-radius:10px;padding:9px 12px;font-weight:bold;min-height:42px;flex:0 0 auto;font-size:13px}
+  @media (prefers-color-scheme: dark){.cal-btn{color:var(--teal)}}
   @media (max-width:719px){
     .due-row{flex-wrap:wrap}
     .due-row .grow{flex:1 1 100%}
@@ -657,7 +659,7 @@ function defaultAccountId(){
   return accountById("banco-1") ? "banco-1" : (state.accounts[0]&&state.accounts[0].id);
 }
 function balancesCardHtml(withMonth){
-  var html='<div class="card"><h2>🏦 Saldos por banco <span class="sub">saldo real actual, no solo del mes</span></h2>'+
+  var html='<div class="card"><h2>🏦 Saldo acumulado por cuenta <span class="sub">saldo inicial + movimientos hasta hoy; separado del balance del mes</span></h2>'+
     '<div class="acct-total"><span class="muted">Total en bancos y efectivo</span>'+
     '<span class="v">'+eur(totalBalance())+"</span></div>";
   state.accounts.forEach(function(a){
@@ -783,6 +785,7 @@ function dueRow(d, withActions){
   var actions="";
   if(withActions){
     if(d.active) actions += '<button type="button" class="pay-btn" data-action="pay-due" data-id="'+esc(d.id)+'">Pagar</button>';
+    if(d.active) actions += '<button type="button" class="cal-btn" data-action="export-ics-one" data-id="'+esc(d.id)+'" aria-label="Agregar '+esc(d.name)+' al calendario">📅 Calendario</button>';
     actions += '<button type="button" class="icon-btn" data-action="edit-due" data-id="'+esc(d.id)+'" aria-label="Editar">✎</button>';
     actions += '<button type="button" class="icon-btn" data-action="toggle-due" data-id="'+esc(d.id)+'" aria-label="'+(d.active?"Desactivar":"Activar")+'">'+(d.active?"⏸":"▶")+"</button>";
     actions += '<button type="button" class="icon-btn danger" data-action="del-due" data-id="'+esc(d.id)+'" aria-label="Eliminar">🗑</button>';
@@ -954,8 +957,12 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Vencidos</div><div class="v '+(overdue.length?"neg":"")+'">'+overdue.length+"</div></div>"+
     '<div class="t"><div class="k">Próximos 7 días</div><div class="v">'+next7.length+"</div></div>"+
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
-    '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button></div>'+
-    '<div class="info-box">Los avisos se ven al abrir la app. Para que te recuerde un vencimiento puntual, pedíselo a Muse y te lo agenda.</div>';
+    '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
+    '<button type="button" class="btn teal" data-action="export-ics-all">📅 Agregar vencimientos al calendario</button></div>'+
+    '<div class="info-box">📅 <b>Recordatorios en tu calendario:</b> al tocar el botón se descarga un archivo '+
+    '(<b>.ics</b>) con todos los vencimientos activos; abrilo con el calendario del teléfono (Google Calendar / Android) '+
+    'para importarlo y recibir el aviso aunque la app esté cerrada. También podés exportar uno solo con su botón '+
+    '<b>Calendario</b>. Si después cambiás un vencimiento, volvé a exportarlo e importarlo: no se sincroniza solo.</div>';
   html+=group("🔴 Vencidos", overdue, "Nada vencido. Bien ahí. ✅");
   html+=group("🟠 Próximos 7 días", next7, "Nada vence esta semana.");
   html+=group("📅 Más adelante", later, "No hay vencimientos más adelante.");
@@ -1507,6 +1514,116 @@ function accountsForm(){
   });
 }
 
+/* ---------- Recordatorios en calendario (.ics, RFC 5545) ---------- */
+function icsEscape(s){
+  return String(s==null?"":s)
+    .replace(/\\/g,"\\\\")
+    .replace(/;/g,"\\;")
+    .replace(/,/g,"\\,")
+    .replace(/\r\n|\r|\n/g,"\\n");
+}
+/* Pliega líneas a 75 octetos (RFC 5545) sin partir caracteres UTF-8. */
+function icsFold(line){
+  var out="", cur="", curBytes=0;
+  for(var i=0;i<line.length;i++){
+    var ch=line[i], code=line.charCodeAt(i), bytes=code<128?1:(code<2048?2:3);
+    if(curBytes+bytes>74 && cur){
+      out+=cur+"\r\n "; cur=""; curBytes=1;
+    }
+    cur+=ch; curBytes+=bytes;
+  }
+  return out+cur;
+}
+function icsLocalDateTime(dateStr, hhmmss){
+  var p=parseDate(dateStr);
+  return p.y+pad2(p.m)+pad2(p.d)+"T"+hhmmss;
+}
+function icsDtstamp(now){
+  var d=now||new Date();
+  return d.getUTCFullYear()+pad2(d.getUTCMonth()+1)+pad2(d.getUTCDate())+"T"+
+    pad2(d.getUTCHours())+pad2(d.getUTCMinutes())+pad2(d.getUTCSeconds())+"Z";
+}
+function icsRrule(d){
+  var p=parseDate(d.date);
+  var anchor=d.anchorDay||(p?p.d:1);
+  if(d.freq==="mensual"||d.freq==="bimestral"||d.freq==="trimestral"||d.freq==="semestral"){
+    var interval=freqMonths(d.freq);
+    var rule="RRULE:FREQ=MONTHLY"+(interval>1?";INTERVAL="+interval:"");
+    /* Día 31: último día de cada mes (31/01, 28/02, 31/03…), igual que en la app. */
+    if(anchor>=31) rule+=";BYMONTHDAY=-1";
+    return rule;
+  }
+  if(d.freq==="anual"){
+    var yearly="RRULE:FREQ=YEARLY";
+    /* 29/02: último día de febrero (28 en años no bisiestos), igual que en la app. */
+    if(p && p.m===2 && anchor>=29) yearly+=";BYMONTH=2;BYMONTHDAY=-1";
+    return yearly;
+  }
+  return null; /* única vez: sin recurrencia */
+}
+function dueEventLines(d, dtstamp){
+  var amountTxt=d.amount>0 ? amountInputValue(d.amount)+" €" : null;
+  var summary="Vencimiento: "+d.name+(amountTxt?(" — "+amountTxt):"");
+  var descLines=[
+    "Importe estimado: "+(amountTxt||"sin importe cargado")+
+      (d.fixedVar==="variable"?" (variable, puede cambiar)":" (fijo)"),
+    "Banco/cuenta de donde se descuenta: "+accountName(d.accountId,d.account),
+    "Categoría: "+d.category,
+    "Frecuencia: "+freqLabel(d.freq),
+    "Quién paga: "+d.who
+  ];
+  if(d.note) descLines.push("Nota: "+d.note);
+  descLines.push("Recordatorio generado por Casa Tracker. Si el vencimiento cambia, volvé a exportarlo desde la app.");
+  var warn=Math.max(0,parseInt(d.warnDays,10)||0);
+  var lines=[
+    "BEGIN:VEVENT",
+    "UID:"+d.id+"@casa-tracker",
+    "DTSTAMP:"+dtstamp,
+    "DTSTART:"+icsLocalDateTime(d.date,"090000"),
+    "DTEND:"+icsLocalDateTime(d.date,"093000"),
+    "SUMMARY:"+icsEscape(summary),
+    "DESCRIPTION:"+icsEscape(descLines.join("\n"))
+  ];
+  var rrule=icsRrule(d);
+  if(rrule) lines.push(rrule);
+  lines.push(
+    "BEGIN:VALARM",
+    "ACTION:DISPLAY",
+    "DESCRIPTION:"+icsEscape("Recordatorio: "+summary+" vence el "+fmtDate(d.date)+
+      ". Se descuenta de "+accountName(d.accountId,d.account)+"."),
+    "TRIGGER:"+(warn>0?("-P"+warn+"D"):"-PT0M"),
+    "END:VALARM",
+    "END:VEVENT"
+  );
+  return lines;
+}
+function buildCalendarICS(dues, now){
+  var dtstamp=icsDtstamp(now);
+  var lines=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Casa Tracker//Vencimientos//ES",
+    "CALSCALE:GREGORIAN","METHOD:PUBLISH"];
+  dues.forEach(function(d){
+    lines=lines.concat(dueEventLines(d,dtstamp));
+  });
+  lines.push("END:VCALENDAR");
+  return lines.map(icsFold).join("\r\n")+"\r\n";
+}
+function icsFileSlug(name){
+  var s=normalizeName(name).replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+  return s||"vencimiento";
+}
+function exportDuesICS(dues, filename){
+  var list=(dues||[]).filter(function(d){ return d.active; });
+  if(!list.length){
+    toast("No hay vencimientos activos para agregar al calendario. Cargá o activá uno primero.", true);
+    return false;
+  }
+  download(filename, buildCalendarICS(list), "text/calendar;charset=utf-8");
+  toast(list.length===1
+    ? "Archivo de calendario descargado: abrilo con el calendario del teléfono para importarlo."
+    : "Archivo descargado con "+list.length+" vencimientos: abrilo con el calendario del teléfono para importarlo.");
+  return true;
+}
+
 /* ---------- Exportar / importar ---------- */
 function download(filename, content, mime){
   var blob=new Blob([content],{type:mime});
@@ -1677,6 +1794,11 @@ document.addEventListener("click",function(e){
         });
       });
   }
+  else if(action==="export-ics-all") exportDuesICS(activeDues(), "casa-tracker-vencimientos.ics");
+  else if(action==="export-ics-one"){
+    var cd=findDue(id);
+    if(cd) exportDuesICS([cd], "casa-tracker-"+icsFileSlug(cd.name)+".ics");
+  }
   else if(action==="manage-accounts") accountsForm();
   else if(action==="export-json") exportJSON();
   else if(action==="import-json") document.getElementById("import-file").click();
@@ -1736,6 +1858,8 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   shiftMonth:shiftMonth, daysBetween:daysBetween, parseDate:parseDate,
   sanitizeState:sanitizeState, movementsCSV:movementsCSV,
   accountBalance:accountBalance, totalBalance:totalBalance,
+  buildCalendarICS:buildCalendarICS, icsEscape:icsEscape, icsFileSlug:icsFileSlug,
+  exportDuesICS:exportDuesICS,
   getState:function(){ return state; }};
 </script>
 <script>
