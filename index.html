@@ -274,6 +274,10 @@
   .avail-box .detail{font-size:12.5px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere}
   .avail-line{font-weight:bold}
   .backup-line{font-size:12.5px;color:var(--muted);text-align:center;margin:2px 0 0}
+  .app-credits{text-align:center;color:var(--muted);font-size:12.5px;line-height:1.65;
+    padding:16px 12px 8px;margin:4px 0 0}
+  .app-credits p{margin:0}
+  .app-credits .credits-title{color:var(--ink);font-weight:bold;font-size:13px}
   .backup-warn .btn{margin-top:10px}
   .freq-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:14px 0 6px}
   .freq-head .t{font-weight:bold;color:var(--teal-dark)}
@@ -357,6 +361,8 @@
    ============================================================ */
 
 var LS_KEY = "casa-tracker-v1";
+/* Versión visible (pie de la pestaña Backup): actualizar solo acá. */
+var APP_VERSION = {number:"13", date:"18/12/2026"};
 var MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
 var MAX_BANKS = 10;
 var MAX_INSTALLMENTS = 600; /* definido antes de cargar el estado guardado */
@@ -1823,6 +1829,12 @@ function renderBackup(){
   html+='<div class="card"><h2>Zona de peligro</h2>'+
     '<p class="small muted" style="margin-top:0">Borra todos los movimientos (incluidos ajustes de conciliación), vencimientos, frecuentes, categorías personalizadas y presupuestos de este teléfono, y los bancos vuelven a Banco 1, Banco 2, Banco 3 y Efectivo. No se puede deshacer.</p>'+
     '<button type="button" class="btn danger" data-action="wipe">🗑 Borrar todos los datos</button></div>';
+
+  html+='<footer class="app-credits"><p>'+
+    '<span class="credits-title">Casa Tracker · Versión '+esc(APP_VERSION.number)+'</span><br>'+
+    esc(APP_VERSION.date)+'<br>'+
+    'Idea y pruebas: Juan Francisco Pradal<br>'+
+    'Desarrollo: Messi (Muse)</p></footer>';
   document.getElementById("view-backup").innerHTML=html;
   document.querySelectorAll("[data-budget-cat]").forEach(function(inp){
     inp.addEventListener("change",function(){
