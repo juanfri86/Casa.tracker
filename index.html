@@ -215,6 +215,14 @@
   .btn.archive-btn{background:var(--amber-soft);color:var(--amber);border:1.5px solid var(--amber)}
   .btn.delete-btn{background:var(--red-soft);color:var(--red);border:1.5px solid var(--red)}
   .btn.move-btn{background:var(--bg);color:var(--muted);border:1.5px solid var(--line)}
+  .installment-box{border:1.5px solid var(--line);border-radius:14px;background:var(--bg);padding:4px 14px 12px;margin:14px 0}
+  .installment-box .installment-title{font-weight:bold;font-size:14px;color:var(--teal-dark);margin:12px 0 2px}
+  @media (prefers-color-scheme: dark){.installment-box .installment-title{color:var(--teal)}}
+  .installment-box .field{margin:8px 0}
+  .installment-preview{font-size:13px;color:var(--teal-dark);margin-top:6px}
+  @media (prefers-color-scheme: dark){.installment-preview{color:var(--teal)}}
+  .due-progress{height:8px;background:var(--teal-soft);border-radius:999px;overflow:hidden;margin-top:7px;max-width:340px}
+  .due-progress>i{display:block;height:100%;background:var(--teal);border-radius:999px}
   .form-error{background:var(--red-soft);color:var(--red);border-radius:10px;padding:10px 12px;font-size:13.5px;margin:10px 0;display:none}
   .sheet-actions{display:grid;grid-template-columns:1fr 1.4fr;gap:10px;margin-top:16px}
   .sheet-actions .btn{width:100%}
@@ -303,6 +311,7 @@
 var LS_KEY = "casa-tracker-v1";
 var MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
 var MAX_BANKS = 19;
+var MAX_INSTALLMENTS = 600; /* definido antes de cargar el estado guardado */
 function defaultAccounts(){
   return [
     {id:"banco-1", name:"Banco 1", kind:"banco", archived:false, initialBalance:0},
@@ -490,7 +499,9 @@ function sanitizeState(raw){
         toAccountId: toAcct?toAcct.id:null, toAccount: toAcct?toAcct.name:null,
         who:String(m.who||"Familia"),
         note:String(m.note||""), fixed:!!m.fixed,
-        dueId: m.dueId?String(m.dueId):null, dueDate: m.dueDate?String(m.dueDate):null
+        dueId: m.dueId?String(m.dueId):null, dueDate: m.dueDate?String(m.dueDate):null,
+        installmentCurrent: validInstallments(m.installmentCurrent,m.installmentTotal)?Number(m.installmentCurrent):null,
+        installmentTotal: validInstallments(m.installmentCurrent,m.installmentTotal)?Number(m.installmentTotal):null
       };
     }).filter(function(m){ return !!m; });
   }
@@ -500,6 +511,10 @@ function sanitizeState(raw){
     }).map(function(d){
       var freqOk = FRECUENCIAS.some(function(f){return f.id===d.freq;});
       var acct=ensureAccount(d.accountId, d.account);
+      /* Cuotas opcionales: si vienen inválidas se descartan solo las
+         cuotas, nunca el vencimiento entero. Backups viejos sin estos
+         campos quedan como vencimiento común. */
+      var instOk=validInstallments(d.installmentCurrent,d.installmentTotal);
       return {
         id:String(d.id||uid()), name:String(d.name), category:String(d.category||"Servicios"),
         amount: isFinite(Number(d.amount))?round2(Math.max(0,Number(d.amount))):0,
@@ -510,7 +525,10 @@ function sanitizeState(raw){
         note:String(d.note||""), active: d.active!==false,
         anchorDay: Math.max(1, Math.min(31, parseInt(d.anchorDay,10)||parseDate(d.date).d)),
         googleStatus: (d.googleStatus==="pendiente"||d.googleStatus==="abierto")?d.googleStatus:null,
-        lastPaidFor: d.lastPaidFor?String(d.lastPaidFor):null
+        lastPaidFor: d.lastPaidFor?String(d.lastPaidFor):null,
+        installmentCurrent: instOk?Number(d.installmentCurrent):null,
+        installmentTotal: instOk?Number(d.installmentTotal):null,
+        finished: instOk && d.finished===true
       };
     });
   }
@@ -614,20 +632,69 @@ function activeDues(){
   return state.dues.filter(function(d){ return d.active; })
     .sort(function(a,b){ return a.date<b.date?-1:(a.date>b.date?1:0); });
 }
+/* ---------- Cuotas de préstamos (opcionales) ----------
+   installmentCurrent = próxima cuota a pagar; installmentTotal = total
+   del plan. Ambos null = vencimiento común sin control de cuotas. */
+function validInstallments(current,total){
+  function isIntVal(v){
+    if(typeof v==="number") return Number.isInteger(v);
+    if(typeof v==="string") return /^\d+$/.test(v.trim());
+    return false;
+  }
+  return isIntVal(current) && isIntVal(total) &&
+    Number(current)>=1 && Number(total)>=1 &&
+    Number(current)<=MAX_INSTALLMENTS && Number(total)<=MAX_INSTALLMENTS &&
+    Number(current)<=Number(total);
+}
+function installmentInfo(d){
+  if(!d || !validInstallments(d.installmentCurrent,d.installmentTotal)) return null;
+  var current=Number(d.installmentCurrent), total=Number(d.installmentTotal);
+  return {current:current, total:total, remaining:total-current+1, paid:current-1,
+    isLast:current===total,
+    label:"Cuota "+current+" de "+total};
+}
+/* Valida lo tipeado en el formulario. Devuelve {ok,current,total,error}. */
+function parseInstallments(currentRaw,totalRaw){
+  var c=String(currentRaw==null?"":currentRaw).trim();
+  var t=String(totalRaw==null?"":totalRaw).trim();
+  if(!c && !t) return {ok:true, current:null, total:null};
+  if(!c || !t) return {ok:false, error:"Completá los dos campos de cuotas (actual y total) o dejá los dos vacíos."};
+  if(!/^\d+$/.test(c) || !/^\d+$/.test(t))
+    return {ok:false, error:"Las cuotas van con números enteros, sin decimales. Ej.: cuota actual 12, total 48."};
+  var current=parseInt(c,10), total=parseInt(t,10);
+  if(current<1 || total<1)
+    return {ok:false, error:"La cuota actual y el total tienen que ser 1 o más."};
+  if(current>MAX_INSTALLMENTS || total>MAX_INSTALLMENTS)
+    return {ok:false, error:"El máximo es "+MAX_INSTALLMENTS+" cuotas. Revisá los números."};
+  if(current>total)
+    return {ok:false, error:"La cuota actual ("+current+") no puede ser mayor que el total de cuotas ("+total+")."};
+  return {ok:true, current:current, total:total};
+}
+function installmentRemainingText(info){
+  if(info.isLast) return "es la última cuota (falta solo esta)";
+  return "faltan "+info.remaining+" cuotas incluida la próxima";
+}
 /* Estimado de vencimientos que caen en un mes (proyecta recurrentes). */
 function duesEstimateForMonth(ym){
   var total=0, items=[];
   activeDues().forEach(function(d){
     var step=freqMonths(d.freq), date=d.date, guard=0;
+    /* Con cuotas, el plan se corta: no se proyectan más pagos que los
+       que faltan (incluida la próxima cuota). */
+    var info=installmentInfo(d);
+    var maxOccurrences=info?info.remaining:Infinity;
     if(step===0){
       if(monthKeyOf(date)===ym){ total+=d.amount; items.push({due:d,date:date}); }
       return;
     }
-    while(monthKeyOf(date)<ym && guard<240){ date=addMonthsClamped(date,step,d.anchorDay); guard++; }
+    var occurrence=0; /* 0 = próxima cuota cargada en d.date */
+    while(monthKeyOf(date)<ym && guard<1200){
+      date=addMonthsClamped(date,step,d.anchorDay); occurrence++; guard++;
+    }
     guard=0;
     while(monthKeyOf(date)===ym && guard<24){
-      total+=d.amount; items.push({due:d,date:date});
-      date=addMonthsClamped(date,step,d.anchorDay); guard++;
+      if(occurrence<maxOccurrences){ total+=d.amount; items.push({due:d,date:date}); }
+      date=addMonthsClamped(date,step,d.anchorDay); occurrence++; guard++;
     }
   });
   return {total:round2(total), items:items};
@@ -899,10 +966,22 @@ function movementRow(m, withActions){
     '<div class="amt '+(m.type==="ingreso"?"pos":(isTr?"":"neg"))+'">'+sign+" "+eur(m.amount)+"</div>"+actions+"</div>";
 }
 function dueRow(d, withActions){
-  var st = d.active ? dueStatus(d) : {label:"Desactivado", cls:"grey"};
+  var info=installmentInfo(d);
+  var st = d.active ? dueStatus(d)
+    : (d.finished&&info ? {label:"Finalizado", cls:"green"} : {label:"Desactivado", cls:"grey"});
   var meta = [fmtDate(d.date), freqLabel(d.freq), d.category,
     "🏦 "+accountLabel(d.accountId,d.account), d.who,
     d.fixedVar==="fijo"?"Importe fijo":"Importe variable"].join(" · ");
+  if(info){
+    if(d.finished){
+      meta += "<br>"+info.label+" pagada · plan finalizado ("+info.total+" de "+info.total+")";
+    }else{
+      meta += "<br>"+info.label+" · "+installmentRemainingText(info)+
+        (info.paid>0?(" · ya pagadas "+info.paid):"");
+      if(d.fixedVar==="fijo" && d.amount>0)
+        meta += " · restante estimado "+eur(round2(info.remaining*d.amount));
+    }
+  }
   if(d.note) meta += " · " + d.note;
   if(d.active){
     var bal=accountBalance(d.accountId).current;
@@ -920,9 +999,18 @@ function dueRow(d, withActions){
   }
   var googleBadge = (d.active && d.googleStatus)
     ? ' <span class="badge '+(d.googleStatus==="pendiente"?"amber":"grey")+'">Google: '+d.googleStatus+"</span>" : "";
+  var instBadge = info ? ' <span class="badge teal">'+esc(info.label)+"</span>" : "";
+  var progressHtml="";
+  if(info){
+    var pctPaid=d.finished?100:Math.round(info.paid/info.total*1000)/10;
+    progressHtml='<div class="due-progress" role="img" aria-label="'+
+      esc((d.finished?info.total:info.paid)+" de "+info.total+" cuotas pagadas")+
+      '"><i style="width:'+pctPaid+'%"></i></div>';
+  }
   return '<div class="row due-row"><div class="grow"><div class="title">'+esc(d.name)+
-    ' <span class="badge '+st.cls+'">'+esc(st.label)+"</span>"+googleBadge+'</div>'+
-    '<div class="meta">'+meta.split("<br>").map(function(part){ return esc(part); }).join("<br>")+'</div></div>'+
+    ' <span class="badge '+st.cls+'">'+esc(st.label)+"</span>"+instBadge+googleBadge+'</div>'+
+    '<div class="meta">'+meta.split("<br>").map(function(part){ return esc(part); }).join("<br>")+'</div>'+
+    progressHtml+'</div>'+
     '<div class="amt">'+eur(d.amount)+'</div>'+actions+"</div>";
 }
 function categoryBars(ym, limit){
@@ -1089,7 +1177,10 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
     '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
     '<button type="button" class="btn teal" data-action="export-ics-all">📅 Exportar todos como .ics</button></div>'+
-    '<div class="info-box">📅 <b>Google Calendar semi-automático:</b> con el botón <b>Google</b> de cada vencimiento, '+
+    '<div class="info-box">🧾 <b>Préstamos en cuotas:</b> al crear o editar un vencimiento, en <b>“Cuotas (opcional)”</b> '+
+    'cargá la <b>cuota actual</b> (la próxima que te debitan) y el <b>total de cuotas</b>, por ejemplo 12 de 48. '+
+    'Al marcar pagado, la app avanza sola a la cuota siguiente y al pagar la última finaliza el vencimiento.<br><br>'+
+    '📅 <b>Google Calendar semi-automático:</b> con el botón <b>Google</b> de cada vencimiento, '+
     'Casa Tracker abre Google Calendar con el aviso ya completado y vos solo tocás <b>Guardar</b> en Google. '+
     'El evento se crea <b>el día anterior a las 09:00</b> para verificar el saldo: si vence el 15, avisa el 14. '+
     'No es sincronización automática: si cambiás o eliminás un vencimiento acá, el evento en Google no se ajusta solo; '+
@@ -1423,7 +1514,8 @@ function movementForm(existing, presetType){
 function dueForm(existing){
   var isEdit=!!existing;
   var d=existing||{name:"", category:"Servicios", amount:"", fixedVar:"variable",
-    date:todayStr(), freq:"mensual", warnDays:3, accountId:defaultAccountId(), who:"Familia", note:""};
+    date:todayStr(), freq:"mensual", warnDays:3, accountId:defaultAccountId(), who:"Familia", note:"",
+    installmentCurrent:null, installmentTotal:null};
   var fixedVar=d.fixedVar;
   var sheet=openSheet(
     "<h3>"+(isEdit?"Editar vencimiento":"Nuevo vencimiento")+"</h3>"+
@@ -1445,6 +1537,16 @@ function dueForm(existing){
     '<div class="field"><label for="d-warn">Avisar días antes (en la app)</label>'+
       '<input id="d-warn" type="number" min="0" max="60" step="1" value="'+esc(d.warnDays)+'">'+
       '<div class="hint">Solo para el aviso dentro de la app. En Google Calendar el aviso queda el día anterior a las 09:00.</div></div></div>'+
+    '<div class="installment-box"><div class="installment-title">Cuotas (opcional)</div>'+
+      '<div class="hint" style="font-size:12.5px;color:var(--muted)">Para préstamos y compras en cuotas. '+
+      'La cuota actual es la próxima que te debitan. Dejá los dos vacíos si no es un plan de cuotas.</div>'+
+      '<div class="two"><div class="field"><label for="d-inst-current">Cuota actual</label>'+
+        '<input id="d-inst-current" type="number" inputmode="numeric" min="1" max="'+MAX_INSTALLMENTS+'" step="1" placeholder="Ej.: 12" value="'+
+        (d.installmentCurrent?esc(d.installmentCurrent):"")+'"></div>'+
+      '<div class="field"><label for="d-inst-total">Total de cuotas</label>'+
+        '<input id="d-inst-total" type="number" inputmode="numeric" min="1" max="'+MAX_INSTALLMENTS+'" step="1" placeholder="Ej.: 48" value="'+
+        (d.installmentTotal?esc(d.installmentTotal):"")+'"></div></div>'+
+      '<div class="installment-preview" id="d-inst-preview"></div></div>'+
     '<div class="field"><label for="d-cat">Categoría del gasto</label><select id="d-cat">'+
       optionsHtml(state.categories.gasto, d.category)+"</select></div>"+
     '<div class="field"><label for="d-account">Banco de donde se descuenta *</label>'+
@@ -1464,7 +1566,9 @@ function dueForm(existing){
     });
   }
   sheet.querySelectorAll("[data-seg-fv]").forEach(function(b){
-    b.addEventListener("click",function(){ fixedVar=b.getAttribute("data-seg-fv"); paintSeg(); });
+    b.addEventListener("click",function(){
+      fixedVar=b.getAttribute("data-seg-fv"); paintSeg(); updateInstallmentPreview();
+    });
   });
   function updateDueHint(){
     var selA=sheet.querySelector("#d-account");
@@ -1477,9 +1581,36 @@ function dueForm(existing){
       txt+=" · ⚠ Banco archivado: elegí un banco activo para que se descuente de ahí.";
     sheet.querySelector("#d-balance-hint").textContent=txt;
   }
+  function updateInstallmentPreview(){
+    var el=sheet.querySelector("#d-inst-preview");
+    var parsed=parseInstallments(sheet.querySelector("#d-inst-current").value,
+      sheet.querySelector("#d-inst-total").value);
+    if(!parsed.ok || parsed.current===null){ el.textContent=""; return; }
+    var info=installmentInfo({installmentCurrent:parsed.current, installmentTotal:parsed.total});
+    var txt=info.label+": "+installmentRemainingText(info)+
+      (info.paid>0?(" · ya pagadas "+info.paid):"")+".";
+    var amt=parseAmount(sheet.querySelector("#d-amount").value);
+    if(fixedVar==="fijo" && !isNaN(amt) && amt>0)
+      txt+=" Restante estimado: "+eur(round2(info.remaining*amt))+".";
+    var step=freqMonths(sheet.querySelector("#d-freq").value);
+    var dateVal=sheet.querySelector("#d-date").value;
+    if(step>0 && info.remaining>1 && parseDate(dateVal)){
+      txt+=" Última cuota estimada: "+
+        fmtDate(addMonthsClamped(dateVal,(info.remaining-1)*step,parseDate(dateVal).d))+".";
+    }
+    el.textContent=txt;
+  }
   sheet.querySelector("#d-account").addEventListener("change",updateDueHint);
-  sheet.querySelector("#d-amount").addEventListener("input",updateDueHint);
+  sheet.querySelector("#d-amount").addEventListener("input",function(){
+    updateDueHint(); updateInstallmentPreview();
+  });
+  ["#d-inst-current","#d-inst-total"].forEach(function(sel){
+    sheet.querySelector(sel).addEventListener("input",updateInstallmentPreview);
+  });
+  sheet.querySelector("#d-freq").addEventListener("change",updateInstallmentPreview);
+  sheet.querySelector("#d-date").addEventListener("change",updateInstallmentPreview);
   updateDueHint();
+  updateInstallmentPreview();
   sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
   paintSeg();
   var submitted=false;
@@ -1497,6 +1628,11 @@ function dueForm(existing){
     if(isNaN(warn)||warn<0||warn>60) return fieldError(sheet,"Los días de aviso van de 0 a 60.");
     if(!accountById(sheet.querySelector("#d-account").value))
       return fieldError(sheet,"Elegí el banco de donde se descuenta.");
+    var inst=parseInstallments(sheet.querySelector("#d-inst-current").value,
+      sheet.querySelector("#d-inst-total").value);
+    if(!inst.ok) return fieldError(sheet,inst.error);
+    if(inst.current!==null && sheet.querySelector("#d-freq").value==="unica" && inst.current<inst.total)
+      return fieldError(sheet,"Para un plan de cuotas elegí una frecuencia (Mensual, Bimestral…), no “Única vez”: todavía faltan cuotas después de esta.");
     submitted=true;
     var data={name:name, amount:amount||0, fixedVar:fixedVar, date:date,
       freq:sheet.querySelector("#d-freq").value, warnDays:warn,
@@ -1505,16 +1641,24 @@ function dueForm(existing){
       account:accountName(sheet.querySelector("#d-account").value),
       who:sheet.querySelector("#d-who").value,
       note:sheet.querySelector("#d-note").value.trim(),
+      installmentCurrent:inst.current, installmentTotal:inst.total,
       anchorDay:parseDate(date).d};
-    var savedDue;
+    var savedDue, unFinished=false;
     if(isEdit){
       var dateChanged = existing.date!==date;
+      var wasFinished=!!existing.finished;
       Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
       if(dateChanged) existing.lastPaidFor=null;
+      /* Si corrige la cuota o quita las cuotas, ya no está finalizado. */
+      if(wasFinished && (inst.current===null || inst.current<inst.total)){
+        existing.finished=false; unFinished=true;
+        if(existing.lastPaidFor===existing.date) existing.lastPaidFor=null;
+      }
       if(existing.active) existing.googleStatus="pendiente";
       savedDue=existing;
     }else{
       data.id=uid(); data.active=true; data.lastPaidFor=null; data.googleStatus="pendiente";
+      data.finished=false;
       state.dues.push(data);
       savedDue=data;
     }
@@ -1525,6 +1669,8 @@ function dueForm(existing){
     }else if(!isEdit){
       toast("Vencimiento «"+name+"» guardado para el "+fmtDate(date)+". Google: pendiente.",
         false, function(){ openGoogleForDue(savedDue,false); }, "Agregar a Google Calendar");
+    }else if(unFinished){
+      toast("Vencimiento actualizado y ya no figura finalizado. Está desactivado: activalo con ▶ para seguir pagándolo.");
     }else{
       toast("Vencimiento actualizado.");
     }
@@ -1536,12 +1682,23 @@ function payDueForm(due){
   if(due.lastPaidFor===due.date){
     toast("Este vencimiento ya fue marcado como pagado.",true); return;
   }
+  var info=installmentInfo(due);
+  var isLastInstallment=!!(info && info.isLast);
+  var stepMonths=freqMonths(due.freq)||(info&&!info.isLast?1:0);
+  var nextDate=stepMonths?addMonthsClamped(due.date,stepMonths,due.anchorDay):null;
+  var paySub="Vencía el "+fmtDate(due.date)+" ("+esc(relDayLabel(due.date))+"). ";
+  if(info) paySub+="<b>"+esc(info.label)+"</b> · "+esc(installmentRemainingText(info))+". ";
+  paySub+="Se crea el gasto automáticamente";
+  if(isLastInstallment)
+    paySub+=" y, como es la <b>última cuota</b>, el vencimiento queda <b>finalizado</b>: no se genera un próximo vencimiento.";
+  else if(due.freq==="unica" && !info)
+    paySub+=" y el vencimiento queda cerrado.";
+  else
+    paySub+=" y la próxima fecha pasa a ser el <b>"+fmtDate(nextDate)+"</b>"+
+      (info?(" con la <b>cuota "+(info.current+1)+" de "+info.total+"</b>"):"")+".";
   var sheet=openSheet(
     "<h3>Pagar: "+esc(due.name)+"</h3>"+
-    '<div class="sheet-sub">Vencía el '+fmtDate(due.date)+" ("+esc(relDayLabel(due.date))+"). "+
-    "Se crea el gasto automáticamente"+(due.freq==="unica"
-      ? " y el vencimiento queda cerrado."
-      : " y la próxima fecha pasa a ser el <b>"+fmtDate(addMonthsClamped(due.date,freqMonths(due.freq),due.anchorDay))+"</b>.")+"</div>"+
+    '<div class="sheet-sub">'+paySub+"</div>"+
     '<form id="pay-form" novalidate>'+
     '<div class="two"><div class="field"><label for="p-amount">Importe real pagado (€) *</label>'+
       '<input id="p-amount" inputmode="decimal" value="'+(due.amount?amountInputValue(due.amount):"")+'" placeholder="Ej.: 82,40"></div>'+
@@ -1584,25 +1741,63 @@ function payDueForm(due){
     var payAccountId=sheet.querySelector("#p-account").value;
     if(!accountById(payAccountId)) return fieldError(sheet,"Elegí el banco de donde se descuenta.");
     submitted=true;
-    state.movements.push({
+    /* Foto previa para poder deshacer el pago de forma consistente:
+       se quita el gasto y vuelven fecha, cuota y estado anteriores. */
+    var snapshot={date:due.date, active:due.active, finished:!!due.finished,
+      installmentCurrent:due.installmentCurrent, installmentTotal:due.installmentTotal,
+      lastPaidFor:due.lastPaidFor};
+    var movement={
       id:uid(), type:"gasto", amount:amount, date:date, desc:due.name,
       category:due.category, accountId:payAccountId, account:accountName(payAccountId),
       toAccountId:null, toAccount:null,
-      who:due.who, note:due.note,
-      fixed:due.fixedVar==="fijo", dueId:due.id, dueDate:due.date
-    });
+      who:due.who,
+      note: info ? (due.note ? due.note+" · "+info.label : info.label) : due.note,
+      fixed:due.fixedVar==="fijo", dueId:due.id, dueDate:due.date,
+      installmentCurrent: info?info.current:null,
+      installmentTotal: info?info.total:null
+    };
+    state.movements.push(movement);
     due.lastPaidFor=due.date;
-    var wasUnique=due.freq==="unica";
-    if(wasUnique){ due.active=false; }
-    else{ due.date=addMonthsClamped(due.date,freqMonths(due.freq),due.anchorDay); }
+    var wasUnique=due.freq==="unica" && !info;
+    if(isLastInstallment){
+      due.active=false; due.finished=true; /* fecha y cuota quedan en la última */
+    }else if(wasUnique){
+      due.active=false;
+    }else{
+      due.date=addMonthsClamped(due.date,stepMonths,due.anchorDay);
+      if(info) due.installmentCurrent=info.current+1;
+    }
     save(); closeSheet(); renderAll();
-    if(wasUnique){
+    function undoPayment(){
+      state.movements=state.movements.filter(function(m){ return m.id!==movement.id; });
+      due.date=snapshot.date; due.active=snapshot.active; due.finished=snapshot.finished;
+      due.installmentCurrent=snapshot.installmentCurrent;
+      due.installmentTotal=snapshot.installmentTotal;
+      due.lastPaidFor=snapshot.lastPaidFor;
+      save(); renderAll();
+      toast("Pago deshecho: se quitó el gasto y «"+due.name+"» volvió a como estaba"+
+        (info?(" ("+info.label+", vence el "+fmtDate(snapshot.date)+")"):"")+".");
+    }
+    if(isLastInstallment){
+      toast("🎉 Última cuota pagada: "+info.label+" de «"+due.name+"» ("+eur(amount)+
+        " desde "+accountName(payAccountId)+"). El plan quedó finalizado y no se genera próximo vencimiento. "+
+        "Si habías creado el aviso en Google Calendar, borrá ese evento: la recurrencia de Google no se corta sola.",
+        false, undoPayment, "Deshacer pago",
+        function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+    }else if(wasUnique){
       toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
         ". Si habías creado el aviso en Google Calendar, ya podés borrar ese evento.",
-        false, function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+        false, undoPayment, "Deshacer pago",
+        function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+    }else if(info){
+      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+        ". "+info.label+" pagada; próxima: cuota "+(info.current+1)+" de "+info.total+
+        " el "+fmtDate(due.date)+". El número de cuota en Google Calendar no se actualiza solo.",
+        false, undoPayment, "Deshacer pago");
     }else{
       toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
-        ". Gasto creado en "+due.category+". El aviso recurrente de Google sigue cubriendo el próximo período.");
+        ". Gasto creado en "+due.category+". El aviso recurrente de Google sigue cubriendo el próximo período.",
+        false, undoPayment, "Deshacer pago");
     }
   });
 }
@@ -1939,6 +2134,12 @@ function googleCalendarUrl(d){
     "Frecuencia: "+freqLabel(d.freq),
     "Quién paga: "+d.who
   ];
+  var gInfo=installmentInfo(d);
+  if(gInfo){
+    details.push("Cuota: "+gInfo.current+" de "+gInfo.total+
+      " (la próxima a pagar al crear este aviso; "+installmentRemainingText(gInfo)+").");
+    details.push("El número de cuota no se actualiza solo en Google Calendar: en Casa Tracker avanza cuando marcás pagado. Al pagar la última cuota, borrá este evento recurrente en Google.");
+  }
   if(d.note) details.push("Nota: "+d.note);
   if(googleRecurImperfect(d))
     details.push("Ojo: por caer a fin de mes, en meses cortos este aviso de Google puede correrse un día. Para el aviso exacto un día antes, usá la exportación .ics de Casa Tracker.");
@@ -2033,6 +2234,12 @@ function dueEventLines(d, dtstamp){
     "Frecuencia: "+freqLabel(d.freq),
     "Quién paga: "+d.who
   ];
+  var iInfo=installmentInfo(d);
+  if(iInfo){
+    descLines.push("Cuota: "+iInfo.current+" de "+iInfo.total+
+      " (la próxima a pagar al exportar; "+installmentRemainingText(iInfo)+").");
+    descLines.push("El número de cuota no se actualiza solo en el calendario: en Casa Tracker avanza cuando marcás pagado. Al pagar la última cuota, borrá este evento recurrente del calendario.");
+  }
   if(d.note) descLines.push("Nota: "+d.note);
   descLines.push("Aviso en el calendario: un día antes a las 09:00, para verificar el saldo de la cuenta.");
   descLines.push("Recordatorio generado por Casa Tracker. Si el vencimiento cambia, volvé a exportarlo desde la app.");
@@ -2263,6 +2470,10 @@ document.addEventListener("click",function(e){
   }
   else if(action==="toggle-due"){
     var td=findDue(id); if(!td) return;
+    if(!td.active && td.finished){
+      toast("«"+td.name+"» ya finalizó: se pagó la última cuota. Si fue un error, editalo y corregí la cuota actual.",true);
+      return;
+    }
     td.active=!td.active;
     if(td.active) td.googleStatus="pendiente";
     save(); renderAll();
@@ -2363,6 +2574,9 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   activeAccounts:activeAccounts, archivedAccounts:archivedAccounts,
   activeBanks:activeBanks, bankAccounts:bankAccounts, cashAccount:cashAccount,
   accountOptionsHtml:accountOptionsHtml, balancesCardHtml:balancesCardHtml,
+  installmentInfo:installmentInfo, parseInstallments:parseInstallments,
+  validInstallments:validInstallments, duesEstimateForMonth:duesEstimateForMonth,
+  dueRow:dueRow, MAX_INSTALLMENTS:MAX_INSTALLMENTS,
   getState:function(){ return state; }};
 </script>
 <script>
