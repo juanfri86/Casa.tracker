@@ -80,8 +80,6 @@
   }
   .quick .q-gasto{background:var(--orange);color:#fff}
   .quick .q-ingreso{background:var(--green);color:#fff}
-  .quick .q-venc{background:var(--card);color:var(--teal-dark);border:1.5px solid var(--teal)}
-  @media (prefers-color-scheme: dark){.quick .q-venc{color:var(--teal)}}
 
   .grid2{display:grid;grid-template-columns:1fr;gap:0}
   @media (min-width:720px){.grid2{grid-template-columns:1fr 1fr;gap:14px}.grid2 .card{margin:6px 0}}
@@ -156,6 +154,13 @@
   .btn-stack{display:grid;gap:10px;margin:12px 0}
   .warn-box{background:var(--amber-soft);border:1px solid var(--amber);color:var(--ink);border-radius:12px;padding:12px 14px;margin:12px 0;font-size:13.5px}
   .info-box{background:var(--teal-soft);border-radius:12px;padding:12px 14px;margin:12px 0;font-size:13.5px}
+  .help-row{display:flex;justify-content:flex-end;margin:2px 0 4px}
+  .help-btn{background:var(--card);color:var(--teal-dark);border:1.5px solid var(--teal);
+    border-radius:999px;padding:8px 16px;font-weight:bold;font-size:13.5px;min-height:42px;box-shadow:var(--shadow)}
+  @media (prefers-color-scheme: dark){.help-btn{color:var(--teal)}}
+  .help-body{font-size:14.5px}
+  .help-body p{margin:0 0 14px}
+  .help-body p:last-child{margin-bottom:2px}
 
   /* ---------- Navegación inferior ---------- */
   .bottomnav{
@@ -199,8 +204,6 @@
   .seg button.on-teal{background:var(--teal);border-color:var(--teal);color:#fff}
   .seg3{grid-template-columns:1fr 1fr 1fr}
   .seg button.on-transferencia{background:var(--teal);border-color:var(--teal);color:#fff}
-  .quick4{grid-template-columns:1fr 1fr}
-  @media (min-width:720px){.quick4{grid-template-columns:repeat(4,1fr)}}
   .quick .q-transf{background:var(--teal-soft);color:var(--teal-dark);border:1.5px solid var(--teal)}
   .acct-total{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:4px 2px 10px;border-bottom:1px solid var(--line)}
   .acct-total .v{font-size:24px;font-weight:bold}
@@ -1039,11 +1042,6 @@ function categoryBars(ym, limit){
 /* ---------- Vista: Inicio ---------- */
 function renderInicio(){
   var t = monthTotals(ui.month);
-  var dues = activeDues();
-  var today = todayStr();
-  var overdue = dues.filter(function(d){ return daysBetween(today,d.date)<0; });
-  var soon = dues.filter(function(d){ var x=daysBetween(today,d.date); return x>=0 && x<=30; });
-  var nextDues = overdue.concat(soon).slice(0,5);
   var warnings = budgetWarnings(ui.month);
   var savedTxt = t.savedPct===null
     ? "Cargá tus ingresos para ver cuánto ahorrás."
@@ -1060,11 +1058,6 @@ function renderInicio(){
     '<div class="inc-exp"><div class="box"><div class="t">Ingresos</div><div class="v">'+eur(t.income)+'</div></div>'+
     '<div class="box"><div class="t">Gastos</div><div class="v">'+eur(t.expense)+'</div></div></div></div>';
   html += balancesCardHtml(false,"inicio");
-  html += '<div class="quick quick4">'+
-    '<button type="button" class="q-gasto" data-action="add-mov" data-type="gasto">＋ Gasto</button>'+
-    '<button type="button" class="q-ingreso" data-action="add-mov" data-type="ingreso">＋ Ingreso</button>'+
-    '<button type="button" class="q-transf" data-action="add-mov" data-type="transferencia">⇄ Transferencia</button>'+
-    '<button type="button" class="q-venc" data-action="add-due">＋ Vencimiento</button></div>';
   if(warnings.length){
     html += '<div class="card"><h2>⚠ Presupuestos al límite</h2>'+warnings.map(function(w){
       return '<div class="row"><div class="grow"><div class="title">'+esc(w.category)+'</div>'+
@@ -1072,23 +1065,14 @@ function renderInicio(){
         '<span class="badge '+(w.pct>=100?"red":"amber")+'">'+Math.round(w.pct)+'%</span></div>';
     }).join("")+"</div>";
   }
-  html += '<div class="grid2">';
-  html += '<div class="card"><h2>Próximos vencimientos'+
-    (overdue.length?' <span class="badge red">'+overdue.length+' vencido'+(overdue.length>1?"s":"")+"</span>":"")+"</h2>"+
-    (nextDues.length ? nextDues.map(function(d){ return dueRow(d,false); }).join("") +
-        '<div class="btn-stack"><button type="button" class="btn ghost small-btn" data-action="tab" data-tab="vencimientos">Ver todos los vencimientos</button></div>'
-      : '<div class="empty"><span class="big-ico">📅</span>No hay vencimientos en los próximos 30 días.<br>'+
-        '<span class="small">Cargá alquiler, luz, gas, internet y cuotas para no olvidarte de ninguno.</span></div>')+
-    "</div>";
   html += '<div class="card"><h2>Gastos por categoría <span class="sub">'+esc(monthLabel(ui.month))+"</span></h2>"+
     categoryBars(ui.month,6)+"</div>";
-  html += "</div>";
   var recent = t.list.slice().sort(function(a,b){ return a.date<b.date?1:(a.date>b.date?-1:0); }).slice(0,5);
   html += '<div class="card"><h2>Últimos movimientos</h2>'+
     (recent.length ? recent.map(function(m){ return movementRow(m,false); }).join("")+
       '<div class="btn-stack"><button type="button" class="btn ghost small-btn" data-action="tab" data-tab="movimientos">Ver todos los movimientos</button></div>'
      : '<div class="empty"><span class="big-ico">🧾</span>Todavía no cargaste movimientos este mes.<br>'+
-       '<span class="small">Tocá <b>＋ Gasto</b> o <b>＋ Ingreso</b> para empezar.</span></div>')+
+       '<span class="small">Cargalos desde la pestaña <b>Movimientos</b>.</span></div>')+
     "</div>";
   document.getElementById("view-inicio").innerHTML = html;
 }
@@ -1158,6 +1142,27 @@ function renderMovimientos(){
 }
 
 /* ---------- Vista: Vencimientos ---------- */
+function vencimientosHelp(){
+  var sheet=openSheet(
+    "<h3>ⓘ Ayuda de vencimientos</h3>"+
+    "<div class='sheet-sub'>Cuotas, Google Calendar y archivos .ics.</div>"+
+    "<div class='help-body'>"+
+    "<p>🧾 <b>Préstamos en cuotas:</b> al crear o editar un vencimiento, en <b>“Cuotas (opcional)”</b> "+
+    "cargá la <b>cuota actual</b> (la próxima que te debitan) y el <b>total de cuotas</b>, por ejemplo 12 de 48. "+
+    "Al marcar pagado, la app avanza sola a la cuota siguiente y al pagar la última finaliza el vencimiento.</p>"+
+    "<p>📅 <b>Google Calendar semi-automático:</b> con el botón <b>Google</b> de cada vencimiento, "+
+    "Casa Tracker abre Google Calendar con el aviso ya completado y vos solo tocás <b>Guardar</b> en Google. "+
+    "El evento se crea <b>el día anterior a las 09:00</b> para verificar el saldo: si vence el 15, avisa el 14. "+
+    "No es sincronización automática: si cambiás o eliminás un vencimiento acá, el evento en Google no se ajusta solo; "+
+    "actualizalo con el botón Google (y borrá el anterior) o borralo en Google.</p>"+
+    "<p><b>Alternativa .ics:</b> el archivo .ics (botón <b>Exportar todos como .ics</b> o el <b>.ics</b> de cada vencimiento) lleva la alarma "+
+    "exacta un día antes y es la opción precisa para vencimientos de fin de mes. Abrilo con el calendario del teléfono para importarlo.</p>"+
+    "</div>"+
+    "<div class='sheet-actions' style='grid-template-columns:1fr'>"+
+      "<button type='button' class='btn teal' data-close>Entendido</button>"+
+    "</div>");
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+}
 function renderVencimientos(){
   var today=todayStr();
   var dues=activeDues();
@@ -1178,16 +1183,8 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
     '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
     '<button type="button" class="btn teal" data-action="export-ics-all">📅 Exportar todos como .ics</button></div>'+
-    '<div class="info-box">🧾 <b>Préstamos en cuotas:</b> al crear o editar un vencimiento, en <b>“Cuotas (opcional)”</b> '+
-    'cargá la <b>cuota actual</b> (la próxima que te debitan) y el <b>total de cuotas</b>, por ejemplo 12 de 48. '+
-    'Al marcar pagado, la app avanza sola a la cuota siguiente y al pagar la última finaliza el vencimiento.<br><br>'+
-    '📅 <b>Google Calendar semi-automático:</b> con el botón <b>Google</b> de cada vencimiento, '+
-    'Casa Tracker abre Google Calendar con el aviso ya completado y vos solo tocás <b>Guardar</b> en Google. '+
-    'El evento se crea <b>el día anterior a las 09:00</b> para verificar el saldo: si vence el 15, avisa el 14. '+
-    'No es sincronización automática: si cambiás o eliminás un vencimiento acá, el evento en Google no se ajusta solo; '+
-    'actualizalo con el botón Google (y borrá el anterior) o borralo en Google.<br><br>'+
-    '<b>Alternativa .ics:</b> el archivo .ics (botón de arriba o el <b>.ics</b> de cada vencimiento) lleva la alarma '+
-    'exacta un día antes y es la opción precisa para vencimientos de fin de mes. Abrilo con el calendario del teléfono para importarlo.</div>';
+    '<div class="help-row"><button type="button" class="help-btn" data-action="venc-help" '+
+    'aria-label="Ayuda sobre cuotas, Google Calendar y archivos .ics">ⓘ Ayuda</button></div>';
   html+=group("🔴 Vencidos", overdue, "Nada vencido. Bien ahí. ✅");
   html+=group("🟠 Próximos 7 días", next7, "Nada vence esta semana.");
   html+=group("📅 Más adelante", later, "No hay vencimientos más adelante.");
@@ -2451,6 +2448,7 @@ document.addEventListener("click",function(e){
       });
   }
   else if(action==="filter-type"){ ui.filterType=el.getAttribute("data-value"); renderMovimientos(); }
+  else if(action==="venc-help") vencimientosHelp();
   else if(action==="add-due") dueForm(null);
   else if(action==="edit-due"){ var d=findDue(id); if(d) dueForm(d); }
   else if(action==="pay-due"){ var pd=findDue(id); if(pd) payDueForm(pd); }
