@@ -264,6 +264,46 @@
   section.view{display:none}
   section.view.on{display:block}
 
+  /* ---------- Disponible real / conciliación / frecuentes / categorías ---------- */
+  .avail-box{background:var(--green-soft);border:1px solid var(--green);border-radius:12px;
+    padding:12px 14px;margin:10px 0 4px}
+  .avail-box.neg-box{background:var(--red-soft);border-color:var(--red)}
+  .avail-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .avail-head .lbl{font-weight:bold;font-size:14px}
+  .avail-head .v{font-size:24px;font-weight:bold;white-space:nowrap}
+  .avail-box .detail{font-size:12.5px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere}
+  .avail-line{font-weight:bold}
+  .backup-line{font-size:12.5px;color:var(--muted);text-align:center;margin:2px 0 0}
+  .backup-warn .btn{margin-top:10px}
+  .freq-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:14px 0 6px}
+  .freq-head .t{font-weight:bold;color:var(--teal-dark)}
+  @media (prefers-color-scheme: dark){.freq-head .t{color:var(--teal)}}
+  .freq-chips{display:flex;flex-wrap:wrap;gap:8px}
+  .freq-chip{border:1.5px solid var(--orange);background:var(--orange-soft);color:var(--ink);
+    border-radius:999px;padding:10px 14px;font-weight:bold;font-size:13.5px;min-height:44px;
+    max-width:100%;overflow-wrap:anywhere;text-align:left}
+  .freq-chip .amt{color:var(--orange-dark)}
+  .freq-empty{font-size:13px;color:var(--muted);margin:0}
+  .mini-btn{border:1.5px solid var(--teal);background:var(--card);color:var(--teal-dark);
+    border-radius:999px;padding:8px 13px;font-weight:bold;font-size:12.5px;min-height:40px;flex:0 0 auto}
+  @media (prefers-color-scheme: dark){.mini-btn{color:var(--teal)}}
+  .mini-btn.danger{border-color:var(--red);color:var(--red)}
+  .mini-btn.amber{border-color:var(--amber);color:var(--amber)}
+  .cat-admin-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 2px;border-bottom:1px solid var(--line)}
+  .cat-admin-row:last-child{border-bottom:none}
+  .cat-admin-row .grow{flex:1 1 160px;min-width:0}
+  .cat-admin-row .title{font-weight:bold;font-size:14.5px;overflow-wrap:anywhere}
+  .cat-admin-row .meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+  .cat-admin-actions{display:flex;flex-wrap:wrap;gap:6px}
+  .base-cats{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+  .dup-warning{background:var(--amber-soft);border:1.5px solid var(--amber);border-radius:12px;
+    padding:12px 14px;margin:12px 0;font-size:13.5px;display:none}
+  .dup-warning .btn-stack{margin:10px 0 0}
+  .recon-box{background:var(--teal-soft);border-radius:12px;padding:12px 14px;margin:12px 0;font-size:14px}
+  .recon-box .row{border-bottom:none;padding:5px 0}
+  .filterrow.two-filters{display:grid;grid-template-columns:1fr 1fr}
+  .filter-note{font-size:12.5px;color:var(--muted);margin:4px 2px 0;overflow-wrap:anywhere}
+
   @media print{
     body{padding-bottom:0;background:#fff}
     .topbar,.bottomnav,.no-print,#toast-root,.overlay{display:none!important}
@@ -424,10 +464,11 @@ function amountInputValue(n){ return (Number(n)||0).toFixed(2).replace(".",",");
 /* ---------- Estado y persistencia ---------- */
 function defaultState(){
   return {
-    version:3,
+    version:4,
     accounts:defaultAccounts(),
     movements:[],
     dues:[],
+    templates:[],
     categories:{gasto:CAT_GASTO_DEF.slice(), ingreso:CAT_INGRESO_DEF.slice()},
     budgets:{},
     lastBackup:null
@@ -488,8 +529,11 @@ function sanitizeState(raw){
      cuentas y fechas se conservan igual. */
   if(Array.isArray(raw.movements)){
     st.movements = raw.movements.filter(function(m){
-      return m && typeof m==="object" && (m.type==="gasto"||m.type==="ingreso"||m.type==="transferencia") &&
-        isFinite(Number(m.amount)) && Number(m.amount)>0 && parseDate(m.date);
+      if(!m || typeof m!=="object" || !parseDate(m.date) || !isFinite(Number(m.amount))) return false;
+      /* Ajuste de conciliación: importe con signo (puede ser negativo),
+         nunca cero. El resto de movimientos va siempre en positivo. */
+      if(m.type==="ajuste") return Number(m.amount)!==0;
+      return (m.type==="gasto"||m.type==="ingreso"||m.type==="transferencia") && Number(m.amount)>0;
     }).map(function(m){
       var acct=ensureAccount(m.accountId, m.account);
       var toAcct=null;
@@ -499,7 +543,9 @@ function sanitizeState(raw){
       }
       return {
         id: String(m.id||uid()), type:m.type, amount:round2(m.amount), date:m.date,
-        desc:String(m.desc||""), category:String(m.category||(m.type==="transferencia"?"Transferencia":"Otros gastos")),
+        desc:String(m.desc||""),
+        category:m.type==="ajuste" ? "Ajuste de conciliación"
+          : String(m.category||(m.type==="transferencia"?"Transferencia":"Otros gastos")),
         accountId:acct.id, account:acct.name,
         toAccountId: toAcct?toAcct.id:null, toAccount: toAcct?toAcct.name:null,
         note:String(m.note||""), fixed:!!m.fixed,
@@ -554,6 +600,41 @@ function sanitizeState(raw){
       if(isFinite(v)&&v>0) st.budgets[String(k)]=round2(v);
     });
   }
+  /* Movimientos frecuentes (plantillas). Backups viejos sin este campo
+     importan igual: quedan sin frecuentes, sin inventar ejemplos. */
+  if(Array.isArray(raw.templates)){
+    st.templates = raw.templates.filter(function(t){
+      return t && typeof t==="object" && (t.type==="gasto"||t.type==="ingreso") &&
+        String(t.name||t.desc||"").trim();
+    }).map(function(t){
+      var acct=ensureAccount(t.accountId, t.account);
+      var amt=Number(t.amount);
+      return {
+        id:String(t.id||uid()), type:t.type,
+        name:String(t.name||t.desc).trim(),
+        category:String(t.category||(t.type==="ingreso"?"Otros ingresos":"Otros gastos")),
+        accountId:acct.id, account:acct.name,
+        amount:(isFinite(amt)&&amt>0)?round2(amt):null,
+        fixed:t.type==="gasto" ? !!t.fixed : false
+      };
+    });
+  }
+  /* Categorías usadas pero ausentes de la lista (backups viejos o
+     editados a mano): se incorporan para poder administrarlas y para
+     que los formularios las muestren seleccionadas. */
+  function ensureCategory(type, cat){
+    cat=String(cat||"").trim();
+    if(!cat) return;
+    var exists=st.categories[type].some(function(c){
+      return normalizeName(c)===normalizeName(cat);
+    });
+    if(!exists) st.categories[type].push(cat);
+  }
+  st.movements.forEach(function(m){
+    if(m.type==="gasto"||m.type==="ingreso") ensureCategory(m.type,m.category);
+  });
+  st.dues.forEach(function(d){ ensureCategory("gasto",d.category); });
+  st.templates.forEach(function(t){ ensureCategory(t.type,t.category); });
   if(raw.lastBackup && !isNaN(Date.parse(raw.lastBackup))) st.lastBackup=raw.lastBackup;
   /* Invariante: siempre al menos 1 banco activo (Efectivo no cuenta).
      Si un backup trae más de 19 bancos se conservan todos; solo se
@@ -597,7 +678,7 @@ function save(){
 var ui = {
   tab:"inicio",
   month: todayStr().slice(0,7),
-  search:"", filterType:"todos", filterCat:"todas",
+  search:"", filterType:"todos", filterCat:"todas", filterAccount:"todas",
   accountsExpanded:{inicio:false, reporte:false}
 };
 
@@ -734,6 +815,9 @@ function accountName(id, fallback){
 function movementDeltaFor(m, accountId){
   if(m.type==="ingreso") return m.accountId===accountId ? m.amount : 0;
   if(m.type==="gasto") return m.accountId===accountId ? -m.amount : 0;
+  /* Ajuste de conciliación: importe con signo, solo mueve el saldo
+     acumulado de su cuenta; no es ingreso ni gasto del mes. */
+  if(m.type==="ajuste") return m.accountId===accountId ? m.amount : 0;
   if(m.type==="transferencia"){
     var d=0;
     if(m.accountId===accountId) d-=m.amount;
@@ -758,15 +842,50 @@ function accountBalance(accountId){
 function totalBalance(){
   return round2(state.accounts.reduce(function(acc,a){ return acc+accountBalance(a.id).current; },0));
 }
+/* Vencimientos activos pendientes hasta fin del mes actual: incluye
+   vencidos impagos y solo el próximo vencimiento registrado de cada
+   uno (no se proyectan recurrentes futuros). */
+function pendingDuesUntilMonthEnd(refDate){
+  var ref=parseDate(refDate||todayStr())||parseDate(todayStr());
+  var endDate=ref.y+"-"+pad2(ref.m)+"-"+pad2(daysInMonth(ref.y,ref.m));
+  var items=activeDues().filter(function(d){ return d.date<=endDate; });
+  var byAccount={}, total=0;
+  items.forEach(function(d){
+    var amt=round2(Number(d.amount)||0);
+    total=round2(total+amt);
+    byAccount[d.accountId]=round2((byAccount[d.accountId]||0)+amt);
+  });
+  return {items:items, total:total, byAccount:byAccount, endDate:endDate,
+    month:ref.y+"-"+pad2(ref.m)};
+}
+function accountAvailable(accountId, pending){
+  var p=pending||pendingDuesUntilMonthEnd();
+  var bal=accountBalance(accountId).current;
+  var pend=round2(p.byAccount[accountId]||0);
+  return {balance:bal, pending:pend, available:round2(bal-pend)};
+}
+function availableTotal(pending){
+  var p=pending||pendingDuesUntilMonthEnd();
+  var bal=totalBalance();
+  return {balance:bal, pending:p.total, available:round2(bal-p.total)};
+}
+function hasAnyData(){
+  return !!(state.movements.length||state.dues.length||state.templates.length);
+}
+function backupIsStale(){
+  return hasAnyData() &&
+    (!state.lastBackup || (Date.now()-Date.parse(state.lastBackup))>7*86400000);
+}
 function accountMonthStats(accountId, ym){
-  var inc=0, exp=0, transf=0;
+  var inc=0, exp=0, transf=0, adj=0;
   state.movements.forEach(function(m){
     if(monthKeyOf(m.date)!==ym) return;
     if(m.type==="ingreso" && m.accountId===accountId) inc=round2(inc+m.amount);
     else if(m.type==="gasto" && m.accountId===accountId) exp=round2(exp+m.amount);
+    else if(m.type==="ajuste" && m.accountId===accountId) adj=round2(adj+m.amount);
     else if(m.type==="transferencia") transf=round2(transf+movementDeltaFor(m,accountId));
   });
-  return {income:inc, expense:exp, transfers:transf, net:round2(inc-exp)};
+  return {income:inc, expense:exp, transfers:transf, adjustments:adj, net:round2(inc-exp)};
 }
 function isCashAccount(a){ return !!a && a.kind==="efectivo"; }
 function bankAccounts(){ return state.accounts.filter(function(a){return !isCashAccount(a);}); }
@@ -780,10 +899,11 @@ function isLastActiveBank(a){
   return !!a && !isCashAccount(a) && !a.archived && activeBanks().length<=1;
 }
 function accountUsage(id){
-  var mov=0, dues=0;
+  var mov=0, dues=0, templates=0;
   state.movements.forEach(function(m){ if(m.accountId===id||m.toAccountId===id) mov++; });
   state.dues.forEach(function(d){ if(d.accountId===id) dues++; });
-  return {movements:mov, dues:dues, total:mov+dues};
+  state.templates.forEach(function(t){ if(t.accountId===id) templates++; });
+  return {movements:mov, dues:dues, templates:templates, total:mov+dues+templates};
 }
 /* Selectores: solo cuentas activas. Si el valor actual es una cuenta
    archivada (vencimiento/movimiento viejo), se muestra marcada como
@@ -805,14 +925,22 @@ function defaultAccountId(){
   var aa=activeAccounts()[0];
   return aa?aa.id:(state.accounts[0]&&state.accounts[0].id);
 }
-function accountRowHtml(a, withMonth){
+function accountRowHtml(a, withMonth, pending){
   var b=accountBalance(a.id);
   var meta="Saldo inicial "+eur(b.initial);
   if(b.future) meta+=" · con movimientos futuros: "+eur(b.projected);
+  if(pending){
+    var av=accountAvailable(a.id,pending);
+    meta+='<br><span class="avail-line '+(av.available<0?"neg":"pos")+'">Disponible tras vencimientos: '+
+      eur(av.available)+"</span>"+
+      (av.pending>0?(" (pendientes hasta fin de mes: "+eur(av.pending)+")"):" (sin vencimientos pendientes este mes)")+
+      (av.available<0?" ⚠ no alcanza para los vencimientos de esta cuenta":"");
+  }
   if(withMonth){
     var st=accountMonthStats(a.id, ui.month);
     meta+="<br>"+esc(monthLabel(ui.month))+": ingresos "+eur(st.income)+" · gastos "+eur(st.expense)+
-      " · neto "+eur(st.net)+(st.transfers?(" · transferencias "+(st.transfers>0?"+":"−")+eur(Math.abs(st.transfers))):"");
+      " · neto "+eur(st.net)+(st.transfers?(" · transferencias "+(st.transfers>0?"+":"−")+eur(Math.abs(st.transfers))):"")+
+      (st.adjustments?(" · ajustes de conciliación "+(st.adjustments>0?"+":"−")+eur(Math.abs(st.adjustments))):"");
   }
   var badge=a.archived?' <span class="badge grey">Archivado</span>':"";
   return '<div class="row"><div class="grow"><div class="title">'+esc(a.name)+badge+'</div>'+
@@ -823,7 +951,11 @@ function balancesCardHtml(withMonth, context){
   context=context||"inicio";
   var expanded=!!ui.accountsExpanded[context];
   var active=activeAccounts(), archived=archivedAccounts();
+  /* Disponible real solo en Inicio: saldo menos vencimientos activos
+     pendientes hasta fin del mes actual (con vencidos impagos). */
+  var pending=context==="inicio" ? pendingDuesUntilMonthEnd() : null;
   var archivedRelevant=archived.filter(function(a){
+    if(pending && (pending.byAccount[a.id]||0)>0) return true;
     if(accountBalance(a.id).current!==0) return true;
     if(withMonth){
       var st=accountMonthStats(a.id, ui.month);
@@ -842,10 +974,24 @@ function balancesCardHtml(withMonth, context){
     html+='<div class="meta muted small" style="padding:6px 2px 0">El total incluye '+eur(archivedTotal)+
       ' en cuentas archivadas.</div>';
   }
-  visibleActive.forEach(function(a){ html+=accountRowHtml(a,withMonth); });
+  if(pending){
+    var avT=availableTotal(pending);
+    html+='<div class="avail-box'+(avT.available<0?" neg-box":"")+'">'+
+      '<div class="avail-head"><span class="lbl">💶 Disponible real</span>'+
+      '<span class="v '+(avT.available<0?"neg":"")+'">'+eur(avT.available)+"</span></div>"+
+      '<div class="detail">Saldo acumulado '+eur(avT.balance)+
+      " − vencimientos pendientes hasta fin de "+esc(monthLabel(pending.month))+
+      " ("+fmtDate(pending.endDate)+"): <b>"+eur(avT.pending)+"</b>"+
+      (pending.items.length?(" en "+pending.items.length+" vencimiento(s)"):"")+
+      ". Incluye vencidos impagos y solo el próximo vencimiento registrado de cada uno; "+
+      "los importes variables son estimados."+
+      (avT.available<0?" <b>⚠ El disponible queda negativo: revisá qué cuenta necesita saldo.</b>":"")+
+      "</div></div>";
+  }
+  visibleActive.forEach(function(a){ html+=accountRowHtml(a,withMonth,pending); });
   if(expanded && archivedRelevant.length){
     html+='<div class="acct-section">Archivadas (incluidas en el total)</div>';
-    archivedRelevant.forEach(function(a){ html+=accountRowHtml(a,withMonth); });
+    archivedRelevant.forEach(function(a){ html+=accountRowHtml(a,withMonth,pending); });
   }
   if(expanded && archived.length>archivedRelevant.length){
     html+='<div class="meta muted small" style="padding:8px 2px 0">Hay '+
@@ -864,6 +1010,7 @@ function balancesCardHtml(withMonth, context){
     html+='<button type="button" class="btn ghost small-btn" data-action="toggle-accounts" data-context="'+
       esc(context)+'">'+esc(label)+"</button>";
   }
+  html+='<button type="button" class="btn ghost small-btn" data-action="reconcile">⚖ Conciliar saldo con mi banco</button>';
   html+='<button type="button" class="btn ghost small-btn" data-action="manage-accounts">✎ Editar bancos y saldos iniciales ('+
     bankCount()+"/"+MAX_BANKS+' bancos)</button></div></div>';
   return html;
@@ -956,18 +1103,24 @@ function accountLabel(id, fallback){
 }
 function movementRow(m, withActions){
   var isTr = m.type==="transferencia";
-  var sign = m.type==="ingreso" ? "+" : (isTr ? "⇄" : "−");
+  var isAdj = m.type==="ajuste";
+  var sign = isAdj ? (m.amount>=0?"+":"−")
+    : (m.type==="ingreso" ? "+" : (isTr ? "⇄" : "−"));
   var meta = isTr
     ? [fmtDate(m.date), accountLabel(m.accountId,m.account)+" → "+accountLabel(m.toAccountId,m.toAccount)].join(" · ")
     : [fmtDate(m.date), m.category, accountLabel(m.accountId,m.account)].join(" · ");
   if(m.type==="gasto") meta += " · " + (m.fixed?"Fijo":"Variable");
+  if(isAdj) meta += " · no cuenta como ingreso ni gasto";
   if(m.note) meta += " · " + m.note;
   var actions = withActions ?
     '<button type="button" class="icon-btn" data-action="edit-mov" data-id="'+esc(m.id)+'" aria-label="Editar">✎</button>'+
     '<button type="button" class="icon-btn danger" data-action="del-mov" data-id="'+esc(m.id)+'" aria-label="Eliminar">🗑</button>' : "";
-  return '<div class="row"><div class="grow"><div class="title">'+esc(m.desc||(isTr?"Transferencia":m.category))+'</div>'+
+  var badge = isAdj ? ' <span class="badge amber">⚖ Ajuste</span>' : "";
+  return '<div class="row"><div class="grow"><div class="title">'+
+    esc(m.desc||(isTr?"Transferencia":m.category))+badge+'</div>'+
     '<div class="meta">'+esc(meta)+'</div></div>'+
-    '<div class="amt '+(m.type==="ingreso"?"pos":(isTr?"":"neg"))+'">'+sign+" "+eur(m.amount)+"</div>"+actions+"</div>";
+    '<div class="amt '+((m.type==="ingreso"||(isAdj&&m.amount>=0))?"pos":(isTr?"":"neg"))+'">'+
+    sign+" "+eur(Math.abs(m.amount))+"</div>"+actions+"</div>";
 }
 function dueRow(d, withActions){
   var info=installmentInfo(d);
@@ -1053,10 +1206,21 @@ function renderInicio(){
     html += '<div class="warn-box">⚠ Los datos guardados estaban dañados y la app arrancó limpia. '+
       'Si tenés un backup JSON, importalo desde la pestaña <b>Backup</b>.</div>';
   }
+  if(backupIsStale()){
+    html += '<div class="warn-box backup-warn">⚠ '+
+      (state.lastBackup
+        ? "Hace más de 7 días que no hacés backup ("+esc(lastBackupLabel())+") "
+        : "Todavía no hiciste ningún backup. ")+
+      'Los datos viven solo en este teléfono: exportá el JSON y guardalo en un lugar seguro.'+
+      '<button type="button" class="btn primary" data-action="export-json">⬇ Exportar backup JSON ahora</button></div>';
+  }
   html += '<div class="card balance-card"><div class="lbl">Balance del mes (ingresos − gastos) · '+esc(monthLabel(ui.month))+'</div>'+
     '<div class="big">'+eur(t.balance)+'</div><div class="saved">'+esc(savedTxt)+'</div>'+
     '<div class="inc-exp"><div class="box"><div class="t">Ingresos</div><div class="v">'+eur(t.income)+'</div></div>'+
     '<div class="box"><div class="t">Gastos</div><div class="v">'+eur(t.expense)+'</div></div></div></div>';
+  if(!backupIsStale() && state.lastBackup){
+    html += '<p class="backup-line">✓ Backup al día · '+esc(lastBackupLabel())+"</p>";
+  }
   html += balancesCardHtml(false,"inicio");
   if(warnings.length){
     html += '<div class="card"><h2>⚠ Presupuestos al límite</h2>'+warnings.map(function(w){
@@ -1087,6 +1251,8 @@ function filteredMovements(){
   return list.filter(function(m){
     if(ui.filterType!=="todos" && m.type!==ui.filterType) return false;
     if(ui.filterCat!=="todas" && m.category!==ui.filterCat) return false;
+    if(ui.filterAccount!=="todas" &&
+       m.accountId!==ui.filterAccount && m.toAccountId!==ui.filterAccount) return false;
     if(q){
       var hay = normalizeSearch(m.desc+" "+m.category+" "+m.note+" "+accountName(m.accountId,m.account)+" "+accountName(m.toAccountId,m.toAccount));
       if(hay.indexOf(q)===-1) return false;
@@ -1099,10 +1265,24 @@ function renderMovList(){
   if(!el) return;
   var list=filteredMovements();
   var inc=sumType(list,"ingreso"), exp=sumType(list,"gasto");
+  var adj=round2(list.reduce(function(a,m){ return a+(m.type==="ajuste"?m.amount:0); },0));
   var html='<div class="totals-strip">'+
     '<div class="t"><div class="k">Ingresos</div><div class="v pos">'+eur(inc)+'</div></div>'+
     '<div class="t"><div class="k">Gastos</div><div class="v neg">'+eur(exp)+'</div></div>'+
     '<div class="t"><div class="k">Balance</div><div class="v">'+eur(round2(inc-exp))+"</div></div></div>";
+  var notes=[];
+  if(ui.filterAccount!=="todas"){
+    var acct=accountById(ui.filterAccount);
+    if(acct) notes.push("Mostrando solo <b>"+esc(acct.name)+"</b> (incluye transferencias donde es origen o destino). Saldo actual: <b>"+
+      eur(accountBalance(acct.id).current)+"</b>.");
+    var transfNet=round2(list.reduce(function(a,m){
+      return a+(m.type==="transferencia"?movementDeltaFor(m,ui.filterAccount):0);
+    },0));
+    if(transfNet) notes.push("Transferencias netas en el filtro: "+(transfNet>0?"+":"−")+eur(Math.abs(transfNet))+".");
+  }
+  if(adj) notes.push("Ajustes de conciliación en el filtro: "+(adj>0?"+":"−")+eur(Math.abs(adj))+
+    " (mueven el saldo acumulado, no cuentan en el balance del mes).");
+  if(notes.length) html+='<p class="filter-note">'+notes.join(" ")+"</p>";
   if(!list.length){
     html+='<div class="card"><div class="empty"><span class="big-ico">🔍</span>'+
       (monthMovements(ui.month).length
@@ -1114,13 +1294,41 @@ function renderMovList(){
   }
   el.innerHTML=html;
 }
+function frequentStripHtml(){
+  var head='<div class="freq-head"><span class="t">⭐ Frecuentes</span>'+
+    '<button type="button" class="mini-btn" data-action="manage-templates">Gestionar</button></div>';
+  if(!state.templates.length){
+    return head+'<p class="freq-empty">Sin frecuentes todavía. Creá uno para cargar gastos o ingresos repetidos en dos toques. '+
+      '<button type="button" class="mini-btn" data-action="add-template">＋ Crear frecuente</button></p>';
+  }
+  return head+'<div class="freq-chips">'+state.templates.map(function(t){
+    return '<button type="button" class="freq-chip" data-action="use-template" data-id="'+esc(t.id)+'" '+
+      'aria-label="Cargar frecuente '+esc(t.name)+'">'+
+      (t.type==="ingreso"?"💶 ":"💸 ")+esc(t.name)+
+      (t.amount?' <span class="amt">'+eur(t.amount)+"</span>":"")+"</button>";
+  }).join("")+
+    '<button type="button" class="mini-btn" data-action="add-template">＋ Nuevo</button></div>';
+}
 function renderMovimientos(){
   var cats = state.categories.gasto.concat(state.categories.ingreso);
-  var seen={}, catOpts='<option value="todas">Todas las categorías</option>';
+  if(state.movements.some(function(m){return m.type==="ajuste";}))
+    cats.push("Ajuste de conciliación");
+  var seen={}, catOpts='<option value="todas">Categoría: todas</option>';
   cats.forEach(function(c){
     if(seen[c]) return; seen[c]=1;
     catOpts+='<option value="'+esc(c)+'"'+(ui.filterCat===c?" selected":"")+">"+esc(c)+"</option>";
   });
+  if(ui.filterAccount!=="todas" && !accountById(ui.filterAccount)) ui.filterAccount="todas";
+  var acctOpts='<option value="todas">Cuenta: todas</option>'+
+    state.accounts.filter(function(a){
+      if(!a.archived) return true;
+      return state.movements.some(function(m){
+        return m.accountId===a.id||m.toAccountId===a.id;
+      }) || a.id===ui.filterAccount;
+    }).map(function(a){
+      return '<option value="'+esc(a.id)+'"'+(ui.filterAccount===a.id?" selected":"")+">"+
+        esc(a.name)+(a.archived?" (archivado)":"")+"</option>";
+    }).join("");
   function chip(id,label){
     return '<button type="button" class="chip'+(ui.filterType===id?" on":"")+'" data-action="filter-type" data-value="'+id+'">'+label+"</button>";
   }
@@ -1129,14 +1337,19 @@ function renderMovimientos(){
       '<button type="button" class="q-gasto" data-action="add-mov" data-type="gasto">＋ Gasto</button>'+
       '<button type="button" class="q-ingreso" data-action="add-mov" data-type="ingreso">＋ Ingreso</button>'+
       '<button type="button" class="q-transf" data-action="add-mov" data-type="transferencia">⇄ Transferir</button></div>'+
+    frequentStripHtml()+
     '<div class="searchbar"><input type="search" id="mov-search" placeholder="Buscar: supermercado, luz, sueldo…" value="'+esc(ui.search)+'" aria-label="Buscar movimientos"></div>'+
-    '<div class="chips">'+chip("todos","Todos")+chip("gasto","Gastos")+chip("ingreso","Ingresos")+chip("transferencia","Transferencias")+"</div>"+
-    '<div class="filterrow"><select id="mov-cat-filter" aria-label="Filtrar por categoría">'+catOpts+"</select></div>"+
+    '<div class="chips">'+chip("todos","Todos")+chip("gasto","Gastos")+chip("ingreso","Ingresos")+chip("transferencia","Transferencias")+chip("ajuste","⚖ Ajustes")+"</div>"+
+    '<div class="filterrow two-filters"><select id="mov-cat-filter" aria-label="Filtrar por categoría">'+catOpts+"</select>"+
+    '<select id="mov-acct-filter" aria-label="Filtrar por banco o cuenta">'+acctOpts+"</select></div>"+
     '<div id="mov-list"></div>';
   var search=document.getElementById("mov-search");
   search.addEventListener("input",function(){ ui.search=search.value; renderMovList(); });
   document.getElementById("mov-cat-filter").addEventListener("change",function(e){
     ui.filterCat=e.target.value; renderMovList();
+  });
+  document.getElementById("mov-acct-filter").addEventListener("change",function(e){
+    ui.filterAccount=e.target.value; renderMovList();
   });
   renderMovList();
 }
@@ -1284,15 +1497,68 @@ function lastBackupLabel(){
   if(days===1) return "Último backup: ayer ("+when+").";
   return "Último backup: hace "+days+" días ("+when+").";
 }
+/* ---------- Categorías: base protegidas y personalizadas ---------- */
+function isBaseCategory(type, cat){
+  var base=type==="ingreso"?CAT_INGRESO_DEF:CAT_GASTO_DEF;
+  return base.some(function(c){ return normalizeName(c)===normalizeName(cat); });
+}
+function customCategories(type){
+  return state.categories[type].filter(function(c){ return !isBaseCategory(type,c); });
+}
+function categoryUsage(type, cat){
+  var mov=0, dues=0, templates=0;
+  state.movements.forEach(function(m){
+    if(m.type===type && m.category===cat) mov++;
+  });
+  if(type==="gasto") state.dues.forEach(function(d){ if(d.category===cat) dues++; });
+  state.templates.forEach(function(t){
+    if(t.type===type && t.category===cat) templates++;
+  });
+  var budget=type==="gasto" ? (state.budgets[cat]||0) : 0;
+  return {movements:mov, dues:dues, templates:templates, budget:budget,
+    total:mov+dues+templates};
+}
+function categoryUsageText(type, cat){
+  var u=categoryUsage(type,cat), parts=[];
+  if(u.movements) parts.push(u.movements+" movimiento(s)");
+  if(u.dues) parts.push(u.dues+" vencimiento(s)");
+  if(u.templates) parts.push(u.templates+" frecuente(s)");
+  if(u.budget) parts.push("presupuesto "+eur(u.budget));
+  return parts.length?parts.join(" · "):"sin uso todavía";
+}
+function categoryAdminHtml(){
+  function section(type, title){
+    var customs=customCategories(type);
+    var base=state.categories[type].filter(function(c){ return isBaseCategory(type,c); });
+    var html='<div class="acct-section">'+title+"</div>";
+    if(!customs.length)
+      html+='<p class="small muted" style="margin:4px 0">Sin categorías personalizadas de '+
+        (type==="gasto"?"gasto":"ingreso")+'.</p>';
+    html+=customs.map(function(c){
+      return '<div class="cat-admin-row"><div class="grow"><div class="title">'+esc(c)+'</div>'+
+        '<div class="meta">'+esc(categoryUsageText(type,c))+'</div></div>'+
+        '<div class="cat-admin-actions">'+
+        '<button type="button" class="mini-btn" data-action="cat-rename" data-type="'+type+'" data-cat="'+esc(c)+'">✎ Renombrar</button>'+
+        '<button type="button" class="mini-btn amber" data-action="cat-merge" data-type="'+type+'" data-cat="'+esc(c)+'">Fusionar</button>'+
+        '<button type="button" class="mini-btn danger" data-action="cat-delete" data-type="'+type+'" data-cat="'+esc(c)+'">🗑 Eliminar</button>'+
+        "</div></div>";
+    }).join("");
+    if(base.length)
+      html+='<p class="base-cats">🔒 Base (protegidas, no se renombran ni eliminan): '+
+        base.map(esc).join(", ")+"</p>";
+    return html;
+  }
+  return section("gasto","Personalizadas de gasto")+section("ingreso","Personalizadas de ingreso");
+}
 function renderBackup(){
-  var hasData = state.movements.length||state.dues.length;
-  var stale = hasData && (!state.lastBackup || (Date.now()-Date.parse(state.lastBackup))>7*86400000);
+  var stale = backupIsStale();
   var html="";
   if(stale) html+='<div class="warn-box">⚠ Hace más de 7 días que no hacés backup. '+
     'Los datos viven en este teléfono: si se borra el navegador, se pierden. Exportá el JSON ahora.</div>';
   html+='<div class="card"><h2>Backup de datos</h2>'+
     '<p class="small muted" style="margin-top:0">'+state.movements.length+" movimientos · "+
-    state.dues.length+" vencimientos · "+bankCount()+"/"+MAX_BANKS+" bancos ("+activeBanks().length+
+    state.dues.length+" vencimientos · "+state.templates.length+" frecuente(s) · "+
+    bankCount()+"/"+MAX_BANKS+" bancos ("+activeBanks().length+
     " activos, "+bankAccounts().filter(function(a){return a.archived;}).length+" archivados)"+
     (cashAccount()?" + Efectivo"+(cashAccount().archived?" archivado":""):"")+" · "+esc(lastBackupLabel())+"</p>"+
     '<div class="btn-stack">'+
@@ -1312,6 +1578,10 @@ function renderBackup(){
     }).join("")+"</div>";
 
   html+='<div class="card"><h2>Categorías personalizadas</h2>'+
+    '<p class="small muted" style="margin-top:0">Renombrar, fusionar o eliminar actualiza movimientos, '+
+    'vencimientos, frecuentes y presupuestos que usen la categoría. Las categorías base están protegidas.</p>'+
+    categoryAdminHtml()+
+    '<div class="acct-section">Agregar categoría</div>'+
     '<div class="two"><div class="field" style="margin:0"><label for="new-cat-name">Nombre</label>'+
     '<input id="new-cat-name" placeholder="Ej.: Mascota"></div>'+
     '<div class="field" style="margin:0"><label for="new-cat-type">Tipo</label>'+
@@ -1320,7 +1590,7 @@ function renderBackup(){
     '<p class="small muted">También podés crear una categoría al cargar un movimiento, escribiéndola en el formulario.</p></div>';
 
   html+='<div class="card"><h2>Zona de peligro</h2>'+
-    '<p class="small muted" style="margin-top:0">Borra todos los movimientos, vencimientos, categorías personalizadas y presupuestos de este teléfono, y los bancos vuelven a Banco 1, Banco 2, Banco 3 y Efectivo. No se puede deshacer.</p>'+
+    '<p class="small muted" style="margin-top:0">Borra todos los movimientos (incluidos ajustes de conciliación), vencimientos, frecuentes, categorías personalizadas y presupuestos de este teléfono, y los bancos vuelven a Banco 1, Banco 2, Banco 3 y Efectivo. No se puede deshacer.</p>'+
     '<button type="button" class="btn danger" data-action="wipe">🗑 Borrar todos los datos</button></div>';
   document.getElementById("view-backup").innerHTML=html;
   document.querySelectorAll("[data-budget-cat]").forEach(function(inp){
@@ -1357,7 +1627,23 @@ function fieldError(sheet,msg){
   if(e.scrollIntoView) e.scrollIntoView({block:"nearest"});
 }
 
-function movementForm(existing, presetType){
+function findDuplicateMovement(data, excludeId){
+  var descKey=normalizeName(data.desc);
+  return state.movements.filter(function(m){
+    return m.id!==excludeId && m.type===data.type &&
+      round2(m.amount)===round2(data.amount) && m.date===data.date &&
+      m.accountId===data.accountId &&
+      (m.toAccountId||null)===(data.toAccountId||null) &&
+      normalizeName(m.desc)===descKey;
+  })[0]||null;
+}
+function canonicalCategory(type, name){
+  var found=state.categories[type].filter(function(c){
+    return normalizeName(c)===normalizeName(name);
+  })[0];
+  return found||name;
+}
+function movementForm(existing, presetType, template){
   var isEdit=!!existing;
   if(!isEdit && presetType==="transferencia" && activeAccounts().length<2){
     toast("Para transferir necesitás al menos 2 cuentas activas. Agregá o reactivá un banco (o Efectivo).",true);
@@ -1365,10 +1651,16 @@ function movementForm(existing, presetType){
     return;
   }
   var secondAccount = activeAccounts().filter(function(a){return a.id!==defaultAccountId();})[0];
-  var m=existing||{type:presetType||"gasto", amount:"", date:todayStr(), desc:"",
-    category:"", accountId:defaultAccountId(),
-    toAccountId: secondAccount?secondAccount.id:defaultAccountId(),
-    note:"", fixed:false};
+  var m=existing||(template
+    ? {type:template.type, amount:template.amount||"", date:todayStr(), desc:template.name,
+       category:template.category, accountId:template.accountId||defaultAccountId(),
+       toAccountId: secondAccount?secondAccount.id:defaultAccountId(),
+       note:"", fixed:!!template.fixed}
+    : {type:presetType||"gasto", amount:"", date:todayStr(), desc:"",
+       category:"", accountId:defaultAccountId(),
+       toAccountId: secondAccount?secondAccount.id:defaultAccountId(),
+       note:"", fixed:false});
+  var presetCatPending=(template||isEdit) ? m.category : "";
   var type=m.type;
   var sheet=openSheet(
     "<h3>"+(isEdit?"Editar movimiento":"Nuevo movimiento")+"</h3>"+
@@ -1399,6 +1691,9 @@ function movementForm(existing, presetType){
       '<button type="button" data-seg-fixed="fijo">Fijo</button></div></div>'+
     '<div class="field"><label for="f-note">Nota (opcional)</label>'+
       '<textarea id="f-note" placeholder="Algún detalle para acordarte después…">'+esc(m.note)+"</textarea></div>"+
+    '<div class="btn-stack" id="f-frequent-wrap" style="margin:4px 0 0">'+
+      '<button type="button" class="btn ghost small-btn" data-save-frequent>⭐ Guardar como frecuente</button></div>'+
+    '<div class="dup-warning" id="dup-warning" role="alert"></div>'+
     '<div class="form-error"></div>'+
     '<div class="sheet-actions"><button type="button" class="btn cancel" data-close>Cancelar</button>'+
     '<button type="submit" class="btn primary">'+(isEdit?"Guardar cambios":"Guardar")+"</button></div>"+
@@ -1415,6 +1710,7 @@ function movementForm(existing, presetType){
     });
     var isTr = type==="transferencia";
     sheet.querySelector("#f-fixed-wrap").style.display = type==="gasto"?"":"none";
+    sheet.querySelector("#f-frequent-wrap").style.display = isTr?"none":"";
     sheet.querySelector("#f-cat-wrap").style.display = isTr?"none":"";
     sheet.querySelector("#f-newcat-wrap").style.display = isTr?"none":"";
     sheet.querySelector("#f-to-wrap").style.display = isTr?"":"none";
@@ -1426,7 +1722,12 @@ function movementForm(existing, presetType){
     if(isTr) return;
     var cats=state.categories[type];
     var sel=sheet.querySelector("#f-cat");
-    var current = (isEdit && m.type===type && cats.indexOf(m.category)>-1) ? m.category : (sel.value||cats[0]);
+    var current;
+    if(presetCatPending && type===m.type && cats.indexOf(presetCatPending)>-1){
+      current=presetCatPending; presetCatPending="";
+    }else{
+      current = (isEdit && m.type===type && cats.indexOf(m.category)>-1) ? m.category : (sel.value||cats[0]);
+    }
     if(cats.indexOf(current)===-1) current=cats[0];
     sel.innerHTML=optionsHtml(cats,current);
   }
@@ -1465,15 +1766,39 @@ function movementForm(existing, presetType){
   sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
   paintSeg();
   var submitted=false;
-  sheet.querySelector("#mov-form").addEventListener("submit",function(e){
-    e.preventDefault();
+  sheet.querySelector("[data-save-frequent]").addEventListener("click",function(){
+    if(type==="transferencia") return;
+    var desc=sheet.querySelector("#f-desc").value.trim();
+    var newCat=sheet.querySelector("#f-newcat").value.trim();
+    var category=canonicalCategory(type,newCat||sheet.querySelector("#f-cat").value);
+    var accountId=sheet.querySelector("#f-account").value;
+    if(!desc) return fieldError(sheet,"Escribí la descripción para guardarla como frecuente.");
+    if(!category||!accountById(accountId))
+      return fieldError(sheet,"Elegí categoría y banco/cuenta para el frecuente.");
+    var amt=parseAmount(sheet.querySelector("#f-amount").value);
+    var preset=(!isNaN(amt)&&amt>0)?amt:null;
+    var dup=state.templates.some(function(t){
+      return t.type===type && normalizeName(t.name)===normalizeName(desc) &&
+        t.category===category && t.accountId===accountId &&
+        (t.amount||null)===preset && !!t.fixed===(type==="gasto"&&fixed);
+    });
+    if(dup){ toast("Ese frecuente ya existe con los mismos datos."); return; }
+    if(newCat && state.categories[type].indexOf(category)===-1)
+      state.categories[type].push(category);
+    state.templates.push({id:uid(), type:type, name:desc, category:category,
+      accountId:accountId, account:accountName(accountId), amount:preset,
+      fixed:type==="gasto"?fixed:false});
+    save(); renderAll();
+    toast("⭐ Frecuente «"+desc+"» guardado. Lo ves en Movimientos, arriba de la búsqueda.");
+  });
+  function attemptSave(forceDuplicate){
     if(submitted) return;
     var amount=parseAmount(sheet.querySelector("#f-amount").value);
     var date=sheet.querySelector("#f-date").value;
     var desc=sheet.querySelector("#f-desc").value.trim();
     var isTr=type==="transferencia";
     var newCat=isTr?"":sheet.querySelector("#f-newcat").value.trim();
-    var category=isTr?"Transferencia":(newCat||sheet.querySelector("#f-cat").value);
+    var category=isTr?"Transferencia":canonicalCategory(type,newCat||sheet.querySelector("#f-cat").value);
     var accountId=sheet.querySelector("#f-account").value;
     var toAccountId=isTr?sheet.querySelector("#f-to-account").value:null;
     if(isNaN(amount)||amount<=0) return fieldError(sheet,"Cargá un importe mayor que cero (ej.: 45,90).");
@@ -1483,14 +1808,45 @@ function movementForm(existing, presetType){
     if(!accountById(accountId)) return fieldError(sheet,"Elegí el banco/cuenta.");
     if(isTr && (!accountById(toAccountId) || toAccountId===accountId))
       return fieldError(sheet,"La transferencia tiene que ir a un banco/cuenta distinto del de origen.");
-    submitted=true;
-    if(newCat && state.categories[type].indexOf(newCat)===-1) state.categories[type].push(newCat);
     var data={type:type, amount:amount, date:date,
       desc:desc||"Transferencia entre bancos", category:category,
       accountId:accountId, account:accountName(accountId),
       toAccountId:toAccountId, toAccount:toAccountId?accountName(toAccountId):null,
       note:sheet.querySelector("#f-note").value.trim(),
       fixed:type==="gasto"?fixed:false};
+    /* Aviso de posible duplicado: solo al crear (no al editar ni al
+       pagar un vencimiento). No bloquea: se puede guardar igual. */
+    if(!isEdit && !forceDuplicate){
+      var dup=findDuplicateMovement(data,null);
+      if(dup){
+        var warn=sheet.querySelector("#dup-warning");
+        warn.innerHTML="<b>⚠ Posible duplicado.</b> Ya hay un "+
+          (type==="gasto"?"gasto":(type==="ingreso"?"ingreso":"transferencia"))+
+          " igual: <b>"+esc(dup.desc)+"</b>, "+eur(dup.amount)+", "+fmtDate(dup.date)+
+          ", "+esc(accountLabel(dup.accountId,dup.account))+
+          (dup.toAccountId?(" → "+esc(accountLabel(dup.toAccountId,dup.toAccount))):"")+
+          (dup.category&&type!=="transferencia"?(" · "+esc(dup.category)):"")+
+          ". ¿Lo cargás otra vez igual o volvés a revisar?"+
+          '<div class="btn-stack">'+
+          '<button type="button" class="btn ghost small-btn" data-dup-review>Volver a revisar</button>'+
+          '<button type="button" class="btn primary small-btn" data-dup-save>Guardar igual</button></div>';
+        warn.style.display="block";
+        if(warn.scrollIntoView) warn.scrollIntoView({block:"nearest"});
+        warn.querySelector("[data-dup-review]").addEventListener("click",function(){
+          warn.style.display="none"; warn.innerHTML="";
+          var amtInput=sheet.querySelector("#f-amount");
+          if(amtInput && window.innerWidth>=720) amtInput.focus();
+        });
+        warn.querySelector("[data-dup-save]").addEventListener("click",function(){
+          warn.style.display="none"; warn.innerHTML="";
+          attemptSave(true);
+        });
+        return;
+      }
+    }
+    submitted=true;
+    if(newCat && state.categories[type].indexOf(category)===-1)
+      state.categories[type].push(category);
     if(isEdit){
       Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
       toast("Movimiento actualizado.");
@@ -1500,6 +1856,456 @@ function movementForm(existing, presetType){
       toast((type==="gasto"?"Gasto":(type==="ingreso"?"Ingreso":"Transferencia"))+" de "+eur(amount)+" guardado en "+accountName(accountId)+".");
     }
     save(); closeSheet(); renderAll();
+  }
+  sheet.querySelector("#mov-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    attemptSave(false);
+  });
+}
+
+/* ---------- Movimientos frecuentes (plantillas) ---------- */
+function findTemplate(id){
+  return state.templates.filter(function(t){ return t.id===id; })[0];
+}
+function templatesManagerForm(){
+  var rows=state.templates.length
+    ? state.templates.map(function(t){
+        var acct=accountById(t.accountId);
+        return '<div class="cat-admin-row"><div class="grow"><div class="title">'+
+          (t.type==="ingreso"?"💶 ":"💸 ")+esc(t.name)+
+          (t.amount?' <span class="muted small">'+eur(t.amount)+"</span>":"")+'</div>'+
+          '<div class="meta">'+(t.type==="ingreso"?"Ingreso":"Gasto")+" · "+esc(t.category)+" · "+
+          esc(accountLabel(t.accountId,t.account))+
+          (t.type==="gasto"?(" · "+(t.fixed?"Fijo":"Variable")):"")+
+          (t.amount?"":" · importe a completar")+
+          ((acct&&acct.archived)?" · ⚠ cuenta archivada":"")+"</div></div>"+
+          '<div class="cat-admin-actions">'+
+          '<button type="button" class="mini-btn" data-tpl-edit="'+esc(t.id)+'">✎ Editar</button>'+
+          '<button type="button" class="mini-btn danger" data-tpl-del="'+esc(t.id)+'">🗑 Eliminar</button>'+
+          "</div></div>";
+      }).join("")
+    : '<div class="empty"><span class="big-ico">⭐</span>Todavía no tenés frecuentes.<br>'+
+      '<span class="small">Creá el primero: supermercado, combustible, sueldo…</span></div>';
+  var sheet=openSheet(
+    "<h3>⭐ Movimientos frecuentes</h3>"+
+    '<div class="sheet-sub">Al tocar un frecuente en Movimientos se abre el formulario ya completado '+
+    '(descripción, categoría, banco y, si querés, importe). Solo confirmás importe y fecha.</div>'+
+    rows+
+    '<div class="btn-stack"><button type="button" class="btn primary" data-tpl-add>＋ Nuevo frecuente</button>'+
+    '<button type="button" class="btn cancel" data-close>Cerrar</button></div>');
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  sheet.querySelector("[data-tpl-add]").addEventListener("click",function(){ templateForm(null); });
+  sheet.querySelectorAll("[data-tpl-edit]").forEach(function(b){
+    b.addEventListener("click",function(){
+      var t=findTemplate(b.getAttribute("data-tpl-edit"));
+      if(t) templateForm(t);
+    });
+  });
+  sheet.querySelectorAll("[data-tpl-del]").forEach(function(b){
+    b.addEventListener("click",function(){
+      var t=findTemplate(b.getAttribute("data-tpl-del"));
+      if(!t) return;
+      var idx=state.templates.indexOf(t);
+      state.templates.splice(idx,1);
+      save(); renderAll(); templatesManagerForm();
+      toast("Frecuente «"+t.name+"» eliminado.", false, function(){
+        state.templates.splice(Math.min(idx,state.templates.length),0,t);
+        save(); renderAll(); templatesManagerForm();
+        toast("Frecuente recuperado.");
+      });
+    });
+  });
+}
+function templateForm(existing){
+  var isEdit=!!existing;
+  var t=existing||{type:"gasto", name:"", category:"", accountId:defaultAccountId(),
+    amount:null, fixed:false};
+  var type=t.type, fixed=!!t.fixed;
+  var presetCatPending=isEdit?t.category:"";
+  var sheet=openSheet(
+    "<h3>"+(isEdit?"Editar frecuente":"Nuevo frecuente")+"</h3>"+
+    '<div class="sheet-sub">Plantilla para cargar en dos toques. El importe es opcional: '+
+    'dejalo vacío si cambia cada vez.</div>'+
+    '<form id="tpl-form" novalidate>'+
+    '<div class="seg" role="group" aria-label="Tipo">'+
+      '<button type="button" data-tpl-type="gasto">💸 Gasto</button>'+
+      '<button type="button" data-tpl-type="ingreso">💶 Ingreso</button></div>'+
+    '<div class="field"><label for="t-name">Nombre / descripción *</label>'+
+      '<input id="t-name" placeholder="Ej.: Supermercado, Combustible, Sueldo" value="'+esc(t.name)+'"></div>'+
+    '<div class="two"><div class="field"><label for="t-amount">Importe prefijado (€, opcional)</label>'+
+      '<input id="t-amount" inputmode="decimal" placeholder="Ej.: 50,00" value="'+(t.amount?amountInputValue(t.amount):"")+'"></div>'+
+    '<div class="field"><label for="t-account">Banco/cuenta *</label>'+
+      '<select id="t-account">'+accountOptionsHtml(t.accountId||defaultAccountId())+"</select></div></div>"+
+    '<div class="field"><label for="t-cat">Categoría *</label><select id="t-cat"></select>'+
+      '<div class="hint">¿No está? Escribila abajo y se crea sola.</div></div>'+
+    '<div class="field"><label for="t-newcat">Nueva categoría (opcional)</label>'+
+      '<input id="t-newcat" placeholder="Ej.: Mascota"></div>'+
+    '<div class="field" id="t-fixed-wrap"><label>Tipo de gasto</label>'+
+      '<div class="seg"><button type="button" data-tpl-fixed="variable">Variable</button>'+
+      '<button type="button" data-tpl-fixed="fijo">Fijo</button></div></div>'+
+    '<div class="form-error"></div>'+
+    '<div class="sheet-actions"><button type="button" class="btn cancel" data-tpl-back>Volver</button>'+
+    '<button type="submit" class="btn primary">'+(isEdit?"Guardar cambios":"Crear frecuente")+"</button></div>"+
+    "</form>");
+  function paint(){
+    sheet.querySelectorAll("[data-tpl-type]").forEach(function(b){
+      b.className=b.getAttribute("data-tpl-type")===type?("on-"+type):"";
+    });
+    sheet.querySelectorAll("[data-tpl-fixed]").forEach(function(b){
+      b.className=(b.getAttribute("data-tpl-fixed")==="fijo")===fixed?"on-teal":"";
+    });
+    sheet.querySelector("#t-fixed-wrap").style.display=type==="gasto"?"":"none";
+    var cats=state.categories[type], sel=sheet.querySelector("#t-cat"), current;
+    if(presetCatPending && type===t.type && cats.indexOf(presetCatPending)>-1){
+      current=presetCatPending; presetCatPending="";
+    }else current=sel.value||cats[0];
+    if(cats.indexOf(current)===-1) current=cats[0];
+    sel.innerHTML=optionsHtml(cats,current);
+  }
+  sheet.querySelectorAll("[data-tpl-type]").forEach(function(b){
+    b.addEventListener("click",function(){ type=b.getAttribute("data-tpl-type"); paint(); });
+  });
+  sheet.querySelectorAll("[data-tpl-fixed]").forEach(function(b){
+    b.addEventListener("click",function(){
+      fixed=b.getAttribute("data-tpl-fixed")==="fijo"; paint();
+    });
+  });
+  sheet.querySelector("[data-tpl-back]").addEventListener("click",templatesManagerForm);
+  paint();
+  var submitted=false;
+  sheet.querySelector("#tpl-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    if(submitted) return;
+    var name=sheet.querySelector("#t-name").value.trim();
+    var amountRaw=sheet.querySelector("#t-amount").value.trim();
+    var amount=amountRaw?parseAmount(amountRaw):null;
+    var newCat=sheet.querySelector("#t-newcat").value.trim();
+    var category=canonicalCategory(type,newCat||sheet.querySelector("#t-cat").value);
+    var accountId=sheet.querySelector("#t-account").value;
+    if(!name) return fieldError(sheet,"Escribí el nombre del frecuente.");
+    if(amountRaw && (isNaN(amount)||amount<=0))
+      return fieldError(sheet,"El importe prefijado no es válido (o dejalo vacío).");
+    if(!category) return fieldError(sheet,"Elegí una categoría.");
+    if(!accountById(accountId)) return fieldError(sheet,"Elegí el banco/cuenta.");
+    submitted=true;
+    if(newCat && state.categories[type].indexOf(category)===-1)
+      state.categories[type].push(category);
+    var data={type:type, name:name, category:category, accountId:accountId,
+      account:accountName(accountId), amount:amount,
+      fixed:type==="gasto"?fixed:false};
+    if(isEdit){
+      Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
+    }else{
+      data.id=uid(); state.templates.push(data);
+    }
+    save(); renderAll(); templatesManagerForm();
+    toast("⭐ Frecuente «"+name+"» "+(isEdit?"actualizado":"creado")+".");
+  });
+}
+
+/* ---------- Conciliación de saldo con el banco ---------- */
+function parseSignedAmount(raw){
+  raw=String(raw==null?"":raw).trim();
+  if(!raw) return NaN;
+  return parseSignedInitial(raw);
+}
+function reconcileForm(preselectedId){
+  var selectedId=(preselectedId&&accountById(preselectedId))
+    ? preselectedId : defaultAccountId();
+  var opts=state.accounts.map(function(a){
+    return '<option value="'+esc(a.id)+'"'+(a.id===selectedId?" selected":"")+">"+
+      esc(a.name)+(a.archived?" (archivado)":"")+"</option>";
+  }).join("");
+  var sheet=openSheet(
+    "<h3>⚖ Conciliar saldo con mi banco</h3>"+
+    '<div class="sheet-sub">Compará el saldo que calcula Casa Tracker con el saldo real que ves '+
+    'en tu banco (o el efectivo que contaste). Si difieren, se registra un <b>ajuste de conciliación</b>: '+
+    'mueve solo el saldo acumulado de esa cuenta, no toca el saldo inicial y no cuenta como ingreso ni gasto del mes.</div>'+
+    '<form id="recon-form" novalidate>'+
+    '<div class="field"><label for="r-account">Cuenta *</label>'+
+      '<select id="r-account">'+opts+"</select></div>"+
+    '<div class="field"><label for="r-real">Saldo real actual (€) *</label>'+
+      '<input id="r-real" inputmode="decimal" placeholder="Ej.: 5.860,39">'+
+      '<div class="hint">El que muestra hoy tu banco. Puede ser negativo si la cuenta está en descubierto.</div></div>'+
+    '<div class="recon-box" id="r-compare"></div>'+
+    '<div class="field"><label for="r-note">Nota (opcional)</label>'+
+      '<input id="r-note" placeholder="Ej.: comisión del banco, gasto chico sin cargar…"></div>'+
+    '<div class="form-error"></div>'+
+    '<div class="sheet-actions"><button type="button" class="btn cancel" data-close>Cancelar</button>'+
+    '<button type="submit" class="btn primary" data-recon-go>Registrar ajuste</button></div>'+
+    "</form>");
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  function compare(){
+    var accountId=sheet.querySelector("#r-account").value;
+    var tracker=accountBalance(accountId).current;
+    var real=parseSignedAmount(sheet.querySelector("#r-real").value);
+    var box=sheet.querySelector("#r-compare");
+    var go=sheet.querySelector("[data-recon-go]");
+    var html='<div class="row"><div class="grow">Saldo en Casa Tracker ('+
+      esc(accountLabel(accountId))+')</div><div class="amt">'+eur(tracker)+"</div></div>";
+    if(isNaN(real)){
+      html+='<div class="row"><div class="grow muted">Cargá el saldo real para comparar.</div></div>';
+      go.disabled=true; go.textContent="Registrar ajuste";
+    }else{
+      var diff=round2(real-tracker);
+      html+='<div class="row"><div class="grow">Saldo real informado</div><div class="amt">'+eur(real)+"</div></div>"+
+        '<div class="row"><div class="grow"><b>Diferencia</b></div><div class="amt '+
+        (diff===0?"pos":(diff>0?"pos":"neg"))+'">'+
+        (diff>0?"+":"")+eur(diff)+"</div></div>";
+      if(diff===0){
+        html+='<p class="small" style="margin:6px 0 0">✅ Coincide: no hace falta ningún ajuste.</p>';
+        go.disabled=true; go.textContent="Sin diferencia";
+      }else{
+        html+='<p class="small" style="margin:6px 0 0">Se registrará hoy un ajuste de <b>'+
+          (diff>0?"+":"−")+eur(Math.abs(diff))+"</b> en "+esc(accountLabel(accountId))+
+          ". Queda visible en Movimientos como ⚖ Ajuste y se puede editar o eliminar.</p>";
+        go.disabled=false; go.textContent="Registrar ajuste de "+(diff>0?"+":"−")+eur(Math.abs(diff));
+      }
+    }
+    box.innerHTML=html;
+  }
+  sheet.querySelector("#r-account").addEventListener("change",compare);
+  sheet.querySelector("#r-real").addEventListener("input",compare);
+  compare();
+  var submitted=false;
+  sheet.querySelector("#recon-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    if(submitted) return;
+    var accountId=sheet.querySelector("#r-account").value;
+    if(!accountById(accountId)) return fieldError(sheet,"Elegí la cuenta.");
+    var real=parseSignedAmount(sheet.querySelector("#r-real").value);
+    if(isNaN(real)) return fieldError(sheet,"Cargá el saldo real que muestra tu banco (ej.: 5.860,39).");
+    var tracker=accountBalance(accountId).current;
+    var diff=round2(real-tracker);
+    if(diff===0){
+      toast("✅ El saldo de "+accountName(accountId)+" ya coincide ("+eur(real)+"). No se registró ningún ajuste.");
+      closeSheet(); return;
+    }
+    submitted=true;
+    sheet.querySelector("[data-recon-go]").disabled=true;
+    var userNote=sheet.querySelector("#r-note").value.trim();
+    var movement={
+      id:uid(), type:"ajuste", amount:diff, date:todayStr(),
+      desc:"Ajuste de conciliación — "+accountName(accountId),
+      category:"Ajuste de conciliación",
+      accountId:accountId, account:accountName(accountId),
+      toAccountId:null, toAccount:null,
+      note:(userNote?userNote+" · ":"")+
+        "Saldo real informado: "+eur(real)+" · saldo en la app antes del ajuste: "+eur(tracker),
+      fixed:false, dueId:null, dueDate:null,
+      installmentCurrent:null, installmentTotal:null
+    };
+    state.movements.push(movement);
+    save(); closeSheet(); renderAll();
+    toast("⚖ Ajuste de "+(diff>0?"+":"−")+eur(Math.abs(diff))+" registrado en "+
+      accountName(accountId)+". Nuevo saldo: "+eur(accountBalance(accountId).current)+".",
+      false, function(){
+        state.movements=state.movements.filter(function(m){ return m.id!==movement.id; });
+        save(); renderAll();
+        toast("Ajuste deshecho: "+accountName(accountId)+" volvió a "+eur(accountBalance(accountId).current)+".");
+      }, "Deshacer ajuste");
+  });
+}
+function adjustmentForm(existing){
+  var sheet=openSheet(
+    "<h3>⚖ Editar ajuste de conciliación</h3>"+
+    '<div class="sheet-sub">El importe va con signo: positivo suma saldo, negativo resta. '+
+    'No cuenta como ingreso ni gasto del mes ni en categorías o presupuestos.</div>'+
+    '<form id="adj-form" novalidate>'+
+    '<div class="two"><div class="field"><label for="a-amount">Importe del ajuste (€) *</label>'+
+      '<input id="a-amount" inputmode="decimal" value="'+amountInputValue(existing.amount)+'" placeholder="Ej.: -12,50"></div>'+
+    '<div class="field"><label for="a-date">Fecha *</label>'+
+      '<input id="a-date" type="date" value="'+esc(existing.date)+'"></div></div>'+
+    '<div class="field"><label for="a-account">Cuenta *</label>'+
+      '<select id="a-account">'+accountOptionsHtml(existing.accountId)+"</select>"+
+      '<div class="hint" id="a-hint"></div></div>'+
+    '<div class="field"><label for="a-note">Nota (opcional)</label>'+
+      '<textarea id="a-note">'+esc(existing.note)+"</textarea></div>"+
+    '<div class="form-error"></div>'+
+    '<div class="sheet-actions"><button type="button" class="btn cancel" data-close>Cancelar</button>'+
+    '<button type="submit" class="btn primary">Guardar cambios</button></div>'+
+    "</form>");
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  function updateHint(){
+    var accountId=sheet.querySelector("#a-account").value;
+    var amt=parseSignedAmount(sheet.querySelector("#a-amount").value);
+    /* Saldo sin este ajuste, para mostrar el efecto real de editarlo. */
+    var without=round2(accountBalance(accountId).current-
+      (existing.accountId===accountId && existing.date<=todayStr() ? existing.amount : 0));
+    var txt="Saldo de "+accountLabel(accountId)+" sin este ajuste: "+eur(without);
+    if(!isNaN(amt)&&amt!==0)
+      txt+=" · con el ajuste: "+eur(round2(without+amt));
+    sheet.querySelector("#a-hint").textContent=txt;
+  }
+  sheet.querySelector("#a-account").addEventListener("change",updateHint);
+  sheet.querySelector("#a-amount").addEventListener("input",updateHint);
+  updateHint();
+  var submitted=false;
+  sheet.querySelector("#adj-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    if(submitted) return;
+    var amount=parseSignedAmount(sheet.querySelector("#a-amount").value);
+    var date=sheet.querySelector("#a-date").value;
+    var accountId=sheet.querySelector("#a-account").value;
+    if(isNaN(amount)||amount===0)
+      return fieldError(sheet,"El ajuste no puede ser cero (ej.: -12,50 o 8,00). Si no hace falta, eliminalo.");
+    if(!parseDate(date)) return fieldError(sheet,"La fecha no es válida.");
+    if(!accountById(accountId)) return fieldError(sheet,"Elegí la cuenta.");
+    submitted=true;
+    existing.amount=round2(amount);
+    existing.date=date;
+    existing.accountId=accountId;
+    existing.account=accountName(accountId);
+    existing.desc="Ajuste de conciliación — "+accountName(accountId);
+    existing.category="Ajuste de conciliación";
+    existing.note=sheet.querySelector("#a-note").value.trim();
+    save(); closeSheet(); renderAll();
+    toast("⚖ Ajuste actualizado. Saldo de "+accountName(accountId)+": "+
+      eur(accountBalance(accountId).current)+".");
+  });
+}
+
+/* ---------- Categorías personalizadas: renombrar / fusionar / eliminar ---------- */
+function applyCategoryRename(type, oldCat, newCat){
+  var list=state.categories[type];
+  var idx=list.indexOf(oldCat);
+  if(idx>-1) list[idx]=newCat;
+  state.movements.forEach(function(m){
+    if(m.type===type && m.category===oldCat) m.category=newCat;
+  });
+  if(type==="gasto") state.dues.forEach(function(d){
+    if(d.category===oldCat) d.category=newCat;
+  });
+  state.templates.forEach(function(t){
+    if(t.type===type && t.category===oldCat) t.category=newCat;
+  });
+  if(type==="gasto" && oldCat!==newCat && (oldCat in state.budgets)){
+    state.budgets[newCat]=round2((state.budgets[newCat]||0)+state.budgets[oldCat]);
+    delete state.budgets[oldCat];
+  }
+  if(ui.filterCat===oldCat) ui.filterCat=newCat;
+}
+function applyCategoryMerge(type, sourceCat, destCat){
+  state.movements.forEach(function(m){
+    if(m.type===type && m.category===sourceCat) m.category=destCat;
+  });
+  if(type==="gasto") state.dues.forEach(function(d){
+    if(d.category===sourceCat) d.category=destCat;
+  });
+  state.templates.forEach(function(t){
+    if(t.type===type && t.category===sourceCat) t.category=destCat;
+  });
+  if(type==="gasto" && (sourceCat in state.budgets)){
+    state.budgets[destCat]=round2((state.budgets[destCat]||0)+state.budgets[sourceCat]);
+    delete state.budgets[sourceCat];
+  }
+  state.categories[type]=state.categories[type].filter(function(c){ return c!==sourceCat; });
+  if(ui.filterCat===sourceCat) ui.filterCat=destCat;
+}
+function renameCategoryForm(type, cat){
+  if(isBaseCategory(type,cat)){
+    toast("«"+cat+"» es una categoría base protegida: no se puede renombrar.",true);
+    return;
+  }
+  var sheet=openSheet(
+    "<h3>✎ Renombrar categoría</h3>"+
+    '<div class="sheet-sub">«'+esc(cat)+'» ('+(type==="gasto"?"gasto":"ingreso")+') · '+
+    esc(categoryUsageText(type,cat))+
+    '. Al renombrar se actualiza todo lo que la usa.</div>'+
+    '<form id="cat-rename-form" novalidate>'+
+    '<div class="field"><label for="c-new-name">Nuevo nombre *</label>'+
+      '<input id="c-new-name" value="'+esc(cat)+'"></div>'+
+    '<div class="form-error"></div>'+
+    '<div class="sheet-actions"><button type="button" class="btn cancel" data-close>Cancelar</button>'+
+    '<button type="submit" class="btn primary">Renombrar</button></div></form>');
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  var submitted=false;
+  sheet.querySelector("#cat-rename-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    if(submitted) return;
+    var newCat=sheet.querySelector("#c-new-name").value.trim();
+    if(!newCat) return fieldError(sheet,"Escribí el nuevo nombre.");
+    var dup=state.categories[type].some(function(c){
+      return c!==cat && normalizeName(c)===normalizeName(newCat);
+    });
+    if(dup) return fieldError(sheet,"Ya existe una categoría «"+newCat+"» de "+
+      (type==="gasto"?"gasto":"ingreso")+" (sin importar mayúsculas ni acentos). Si querés unirlas, usá Fusionar.");
+    submitted=true;
+    applyCategoryRename(type,cat,newCat);
+    save(); closeSheet(); renderAll();
+    toast("Categoría «"+cat+"» renombrada a «"+newCat+"» en movimientos, vencimientos, frecuentes y presupuesto.");
+  });
+}
+function mergeCategoryForm(type, cat, mode){
+  var isDelete=mode==="delete";
+  if(isBaseCategory(type,cat)){
+    toast("«"+cat+"» es una categoría base protegida: no se puede "+(isDelete?"eliminar":"fusionar")+".",true);
+    return;
+  }
+  var usage=categoryUsage(type,cat);
+  if(isDelete && usage.total===0){
+    confirmSheet("Eliminar categoría",
+      "«<b>"+esc(cat)+"</b>» no tiene movimientos, vencimientos ni frecuentes"+
+      (usage.budget?(", pero sí un presupuesto de "+eur(usage.budget)+" que también se elimina"):"")+
+      ". ¿La eliminamos?",
+      "Sí, eliminar", true, function(){
+        state.categories[type]=state.categories[type].filter(function(c){ return c!==cat; });
+        if(type==="gasto") delete state.budgets[cat];
+        if(ui.filterCat===cat) ui.filterCat="todas";
+        save(); renderAll();
+        toast("Categoría «"+cat+"» eliminada.");
+      });
+    return;
+  }
+  var destinations=state.categories[type].filter(function(c){ return c!==cat; });
+  if(!destinations.length){
+    toast("No hay otra categoría de "+(type==="gasto"?"gasto":"ingreso")+
+      " para pasarle el contenido de «"+cat+"». Creá una primero.",true);
+    return;
+  }
+  var sheet=openSheet(
+    "<h3>"+(isDelete?"🗑 Eliminar categoría en uso":"Fusionar categoría")+"</h3>"+
+    '<div class="sheet-sub">«'+esc(cat)+'» tiene '+esc(categoryUsageText(type,cat))+
+    '. Para no perder nada, todo pasa a la categoría destino y «'+esc(cat)+'» desaparece.'+
+    (type==="gasto"&&usage.budget
+      ? " Su presupuesto ("+eur(usage.budget)+") se suma al del destino si el destino ya tiene uno."
+      : "")+"</div>"+
+    '<form id="cat-merge-form" novalidate>'+
+    '<div class="field"><label for="c-dest">Categoría destino *</label>'+
+      '<select id="c-dest">'+optionsHtml(destinations,destinations[0])+"</select>"+
+      '<div class="hint" id="c-dest-hint"></div></div>'+
+    '<div class="form-error"></div>'+
+    '<div class="sheet-actions"><button type="button" class="btn cancel" data-close>Cancelar</button>'+
+    '<button type="submit" class="btn '+(isDelete?"danger":"primary")+'">'+
+    (isDelete?"Reasignar y eliminar":"Fusionar")+"</button></div></form>");
+  sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  function updateHint(){
+    var dest=sheet.querySelector("#c-dest").value;
+    var txt="Todo lo de «"+cat+"» pasa a «"+dest+"».";
+    if(type==="gasto"){
+      var destBudget=state.budgets[dest]||0;
+      if(usage.budget&&destBudget)
+        txt+=" Presupuesto resultante de «"+dest+"»: "+eur(destBudget)+" + "+eur(usage.budget)+
+          " = "+eur(round2(destBudget+usage.budget))+".";
+      else if(usage.budget)
+        txt+=" El presupuesto de "+eur(usage.budget)+" pasa a «"+dest+"».";
+    }
+    sheet.querySelector("#c-dest-hint").textContent=txt;
+  }
+  sheet.querySelector("#c-dest").addEventListener("change",updateHint);
+  updateHint();
+  var submitted=false;
+  sheet.querySelector("#cat-merge-form").addEventListener("submit",function(e){
+    e.preventDefault();
+    if(submitted) return;
+    var dest=sheet.querySelector("#c-dest").value;
+    if(!dest||dest===cat) return fieldError(sheet,"Elegí una categoría destino distinta.");
+    submitted=true;
+    applyCategoryMerge(type,cat,dest);
+    save(); closeSheet(); renderAll();
+    toast(isDelete
+      ? "Categoría «"+cat+"» eliminada: todo pasó a «"+dest+"» sin perder movimientos."
+      : "Categoría «"+cat+"» fusionada en «"+dest+"».");
   });
 }
 
@@ -1831,7 +2637,8 @@ function accountsForm(focusId){
     var badges=(isCashAccount(a)?' <span class="badge teal">Efectivo</span>':' <span class="badge teal">Banco</span>')+
       (a.archived?' <span class="badge grey">Archivado</span>':' <span class="badge green">Activo</span>');
     var meta="Saldo actual: <b>"+eur(b.current)+"</b> · "+
-      usage.movements+" movimiento(s) · "+usage.dues+" vencimiento(s)";
+      usage.movements+" movimiento(s) · "+usage.dues+" vencimiento(s)"+
+      (usage.templates?(" · "+usage.templates+" frecuente(s)"):"");
     if(lastBank) meta+="<br>Es el único banco activo: no se puede archivar ni eliminar. Agregá o reactivá otro banco primero.";
     if(a.archived) meta+="<br>No aparece en Inicio ni en los selectores; su saldo sigue incluido en el total.";
     return '<div class="acct-edit" data-acct="'+esc(a.id)+'">'+
@@ -1848,6 +2655,7 @@ function accountsForm(focusId){
         : '<button type="button" class="btn archive-btn" aria-label="Archivar '+esc(a.name)+'" data-acct-archive="'+esc(a.id)+'"'+(lastBank?" disabled":"")+'>📦 Archivar</button>')+
       '<button type="button" class="btn move-btn" aria-label="Subir '+esc(a.name)+'" data-acct-up="'+esc(a.id)+'"'+(idx===0?" disabled":"")+'>↑ Subir</button>'+
       '<button type="button" class="btn move-btn" aria-label="Bajar '+esc(a.name)+'" data-acct-down="'+esc(a.id)+'"'+(idx===group.length-1?" disabled":"")+'>↓ Bajar</button>'+
+      '<button type="button" class="btn ghost" aria-label="Conciliar saldo de '+esc(a.name)+'" data-acct-reconcile="'+esc(a.id)+'">⚖ Conciliar saldo</button>'+
       '<button type="button" class="btn delete-btn" aria-label="Eliminar '+esc(a.name)+'" data-acct-del="'+esc(a.id)+'"'+(lastBank?" disabled":"")+'>🗑 Eliminar</button>'+
       "</div></div>";
   }
@@ -1944,6 +2752,11 @@ function accountsForm(focusId){
   sheet.querySelectorAll("[data-acct-down]").forEach(function(btn){
     btn.addEventListener("click",function(){ moveAccount(btn.getAttribute("data-acct-down"),1); });
   });
+  sheet.querySelectorAll("[data-acct-reconcile]").forEach(function(btn){
+    btn.addEventListener("click",function(){
+      reconcileForm(btn.getAttribute("data-acct-reconcile"));
+    });
+  });
   sheet.querySelectorAll("[data-acct-del]").forEach(function(btn){
     btn.addEventListener("click",function(){
       var acct=accountById(btn.getAttribute("data-acct-del")); if(!acct) return;
@@ -1989,7 +2802,7 @@ function deleteAccountForm(acct){
   var canArchive=!acct.archived && !isLastActiveBank(acct);
   var html="<h3>Eliminar "+esc(acct.name)+"</h3>";
   if(usage.total===0){
-    html+='<div class="sheet-sub">«'+esc(acct.name)+'» no tiene movimientos, transferencias ni vencimientos, '+
+    html+='<div class="sheet-sub">«'+esc(acct.name)+'» no tiene movimientos, transferencias, vencimientos ni frecuentes, '+
       'así que se puede borrar directo.'+
       (acct.initialBalance!==0
         ? ' Ojo: su saldo inicial es <b>'+eur(acct.initialBalance)+'</b> y al eliminarlo el total baja en ese importe.'
@@ -2001,10 +2814,11 @@ function deleteAccountForm(acct){
       '<button type="button" class="btn cancel" data-del-cancel>Cancelar</button></div>';
   }else{
     html+='<div class="sheet-sub">«'+esc(acct.name)+'» está en uso: <b>'+usage.movements+
-      " movimiento(s)</b> (incluye transferencias) y <b>"+usage.dues+" vencimiento(s)</b>. "+
+      " movimiento(s)</b> (incluye transferencias y ajustes), <b>"+usage.dues+" vencimiento(s)</b>"+
+      (usage.templates?(" y <b>"+usage.templates+" frecuente(s)</b>"):"")+". "+
       "Para no perder historial tenés dos caminos:</div>"+
       '<div class="info-box"><b>1) Reasignar todo a otra cuenta activa y eliminar.</b> '+
-      "Los movimientos, las transferencias (origen y destino) y los vencimientos pasan a la cuenta que elijas. "+
+      "Los movimientos, las transferencias (origen y destino), los vencimientos y los frecuentes pasan a la cuenta que elijas. "+
       "Para conservar el saldo total, el saldo inicial de «"+esc(acct.name)+"» ("+eur(acct.initialBalance)+
       ") se suma al saldo inicial de la cuenta destino.</div>"+
       '<div class="field"><label for="del-dest">Cuenta destino (activa)</label>'+
@@ -2074,6 +2888,9 @@ function deleteAccountForm(acct){
     });
     state.dues.forEach(function(d){
       if(d.accountId===acct.id){ d.accountId=dest.id; d.account=dest.name; }
+    });
+    state.templates.forEach(function(t){
+      if(t.accountId===acct.id){ t.accountId=dest.id; t.account=dest.name; }
     });
     dest.initialBalance=round2(dest.initialBalance+acct.initialBalance);
     state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
@@ -2291,12 +3108,12 @@ function download(filename, content, mime){
 }
 function exportJSON(){
   var payload={
-    app:"Casa Tracker", version:3, exportedAt:new Date().toISOString(), currency:"EUR",
+    app:"Casa Tracker", version:4, exportedAt:new Date().toISOString(), currency:"EUR",
     accounts:state.accounts.map(function(a,i){
       return {id:a.id, name:a.name, kind:a.kind||"banco", archived:!!a.archived,
         order:i, initialBalance:a.initialBalance};
     }),
-    movements:state.movements, dues:state.dues,
+    movements:state.movements, dues:state.dues, templates:state.templates,
     categories:state.categories, budgets:state.budgets, lastBackup:state.lastBackup
   };
   download("casa-tracker-backup-"+todayStr()+".json", JSON.stringify(payload,null,2), "application/json");
@@ -2313,7 +3130,8 @@ function movementsCSV(list){
   var lines=[head.join(";")];
   list.slice().sort(function(a,b){ return a.date<b.date?-1:1; }).forEach(function(m){
     lines.push([fmtDate(m.date),
-      m.type==="gasto"?"Gasto":(m.type==="ingreso"?"Ingreso":"Transferencia"), m.desc, m.category,
+      m.type==="gasto"?"Gasto":(m.type==="ingreso"?"Ingreso":
+        (m.type==="ajuste"?"Ajuste de conciliación":"Transferencia")), m.desc, m.category,
       m.amount.toFixed(2).replace(".",","),
       m.type==="transferencia"
         ? accountName(m.accountId,m.account)+" → "+accountName(m.toAccountId,m.toAccount)
@@ -2338,7 +3156,8 @@ function handleImportFile(file){
     var sheet=openSheet(
       "<h3>Importar backup</h3>"+
       '<div class="sheet-sub">El archivo trae <b>'+clean.movements.length+" movimientos</b>, <b>"+
-      clean.dues.length+" vencimientos</b> y <b>"+
+      clean.dues.length+" vencimientos</b>"+
+      (clean.templates.length?(", <b>"+clean.templates.length+" frecuente(s)</b>"):"")+" y <b>"+
       clean.accounts.filter(function(a){return a.kind!=="efectivo";}).length+"/"+MAX_BANKS+" bancos</b>"+
       (clean.accounts.some(function(a){return a.kind==="efectivo";})?" + Efectivo":"")+
       " ("+clean.accounts.filter(function(a){return a.archived;}).length+" cuenta(s) archivada(s))"+
@@ -2386,15 +3205,22 @@ function handleImportFile(file){
           pendingImport.dues.forEach(function(d){
             if(acctMap[d.accountId]){ d.accountId=acctMap[d.accountId]; d.account=accountName(d.accountId); }
           });
-          var movIds={}, dueIds={};
+          pendingImport.templates.forEach(function(t){
+            if(acctMap[t.accountId]){ t.accountId=acctMap[t.accountId]; t.account=accountName(t.accountId); }
+          });
+          var movIds={}, dueIds={}, tplIds={};
           state.movements.forEach(function(m){ movIds[m.id]=1; });
           state.dues.forEach(function(d){ dueIds[d.id]=1; });
-          var addedM=0, addedD=0;
+          state.templates.forEach(function(t){ tplIds[t.id]=1; });
+          var addedM=0, addedD=0, addedT=0;
           pendingImport.movements.forEach(function(m){
             if(!movIds[m.id]){ state.movements.push(m); addedM++; }
           });
           pendingImport.dues.forEach(function(d){
             if(!dueIds[d.id]){ state.dues.push(d); addedD++; }
+          });
+          pendingImport.templates.forEach(function(t){
+            if(!tplIds[t.id]){ state.templates.push(t); addedT++; }
           });
           ["gasto","ingreso"].forEach(function(k){
             pendingImport.categories[k].forEach(function(c){
@@ -2404,7 +3230,7 @@ function handleImportFile(file){
           Object.keys(pendingImport.budgets).forEach(function(c){
             if(!(c in state.budgets)) state.budgets[c]=pendingImport.budgets[c];
           });
-          toast("Fusión lista: +"+addedM+" movimientos, +"+addedD+" vencimientos (sin duplicados)."+
+          toast("Fusión lista: +"+addedM+" movimientos, +"+addedD+" vencimientos, +"+addedT+" frecuentes (sin duplicados)."+
             (bankCount()>MAX_BANKS
               ? " Quedan "+bankCount()+" bancos: podés usarlos, pero no agregar nuevos hasta bajar de "+MAX_BANKS+" eliminando."
               : ""));
@@ -2433,7 +3259,21 @@ document.addEventListener("click",function(e){
   else if(action==="month-today"){ ui.month=todayStr().slice(0,7); renderAll(); }
   else if(action==="goto-month"){ ui.month=el.getAttribute("data-month"); renderAll(); window.scrollTo(0,0); }
   else if(action==="add-mov") movementForm(null, el.getAttribute("data-type")||"gasto");
-  else if(action==="edit-mov"){ var m=findMovement(id); if(m) movementForm(m); }
+  else if(action==="edit-mov"){
+    var m=findMovement(id);
+    if(m && m.type==="ajuste") adjustmentForm(m);
+    else if(m) movementForm(m);
+  }
+  else if(action==="reconcile") reconcileForm();
+  else if(action==="manage-templates") templatesManagerForm();
+  else if(action==="add-template") templateForm(null);
+  else if(action==="use-template"){
+    var tpl=findTemplate(id);
+    if(tpl) movementForm(null, tpl.type, tpl);
+  }
+  else if(action==="cat-rename") renameCategoryForm(el.getAttribute("data-type"), el.getAttribute("data-cat"));
+  else if(action==="cat-merge") mergeCategoryForm(el.getAttribute("data-type"), el.getAttribute("data-cat"), "merge");
+  else if(action==="cat-delete") mergeCategoryForm(el.getAttribute("data-type"), el.getAttribute("data-cat"), "delete");
   else if(action==="del-mov"){
     var mov=findMovement(id); if(!mov) return;
     confirmSheet("Eliminar movimiento",
@@ -2512,8 +3352,10 @@ document.addEventListener("click",function(e){
     var name=document.getElementById("new-cat-name").value.trim();
     var type=document.getElementById("new-cat-type").value;
     if(!name){ toast("Escribí el nombre de la categoría.",true); return; }
-    var exists=state.categories[type].some(function(c){ return c.toLowerCase()===name.toLowerCase(); });
-    if(exists){ toast("Esa categoría ya existe.",true); return; }
+    var exists=state.categories[type].some(function(c){
+      return normalizeName(c)===normalizeName(name);
+    });
+    if(exists){ toast("Esa categoría ya existe (sin importar mayúsculas ni acentos).",true); return; }
     state.categories[type].push(name); save(); renderAll();
     toast("Categoría «"+name+"» agregada.");
   }
@@ -2564,7 +3406,15 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   installmentInfo:installmentInfo, parseInstallments:parseInstallments,
   validInstallments:validInstallments, duesEstimateForMonth:duesEstimateForMonth,
   dueRow:dueRow, MAX_INSTALLMENTS:MAX_INSTALLMENTS,
-  getState:function(){ return state; }};
+  pendingDuesUntilMonthEnd:pendingDuesUntilMonthEnd,
+  accountAvailable:accountAvailable, availableTotal:availableTotal,
+  backupIsStale:backupIsStale, findDuplicateMovement:findDuplicateMovement,
+  categoryUsage:categoryUsage, isBaseCategory:isBaseCategory,
+  customCategories:customCategories, applyCategoryRename:applyCategoryRename,
+  applyCategoryMerge:applyCategoryMerge, monthTotals:monthTotals,
+  filteredMovements:filteredMovements,
+  getState:function(){ return state; },
+  getUi:function(){ return ui; }};
 </script>
 <script>
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
