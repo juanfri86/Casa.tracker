@@ -961,8 +961,10 @@ function renderVencimientos(){
     '<button type="button" class="btn teal" data-action="export-ics-all">📅 Agregar vencimientos al calendario</button></div>'+
     '<div class="info-box">📅 <b>Recordatorios en tu calendario:</b> al tocar el botón se descarga un archivo '+
     '(<b>.ics</b>) con todos los vencimientos activos; abrilo con el calendario del teléfono (Google Calendar / Android) '+
-    'para importarlo y recibir el aviso aunque la app esté cerrada. También podés exportar uno solo con su botón '+
-    '<b>Calendario</b>. Si después cambiás un vencimiento, volvé a exportarlo e importarlo: no se sincroniza solo.</div>';
+    'para importarlo y recibir el aviso aunque la app esté cerrada. <b>El calendario avisa siempre un día antes '+
+    'a las 09:00</b>, para que puedas verificar el saldo de la cuenta: si un vencimiento es el día 15, el aviso '+
+    'llega el 14. También podés exportar uno solo con su botón <b>Calendario</b>. Si ya los habías importado antes '+
+    'o cambiás un vencimiento, borrá el evento viejo del calendario y volvé a exportarlo e importarlo: no se sincroniza solo.</div>';
   html+=group("🔴 Vencidos", overdue, "Nada vencido. Bien ahí. ✅");
   html+=group("🟠 Próximos 7 días", next7, "Nada vence esta semana.");
   html+=group("📅 Más adelante", later, "No hay vencimientos más adelante.");
@@ -1291,9 +1293,9 @@ function dueForm(existing){
       FRECUENCIAS.map(function(f){
         return '<option value="'+f.id+'"'+(f.id===d.freq?" selected":"")+">"+f.label+"</option>";
       }).join("")+"</select></div>"+
-    '<div class="field"><label for="d-warn">Avisar días antes</label>'+
+    '<div class="field"><label for="d-warn">Avisar días antes (en la app)</label>'+
       '<input id="d-warn" type="number" min="0" max="60" step="1" value="'+esc(d.warnDays)+'">'+
-      '<div class="hint">El aviso se ve al abrir la app.</div></div></div>'+
+      '<div class="hint">Solo para el aviso dentro de la app. El calendario siempre avisa un día antes.</div></div></div>'+
     '<div class="field"><label for="d-cat">Categoría del gasto</label><select id="d-cat">'+
       optionsHtml(state.categories.gasto, d.category)+"</select></div>"+
     '<div class="field"><label for="d-account">Banco de donde se descuenta *</label>'+
@@ -1573,8 +1575,8 @@ function dueEventLines(d, dtstamp){
     "Quién paga: "+d.who
   ];
   if(d.note) descLines.push("Nota: "+d.note);
+  descLines.push("Aviso en el calendario: un día antes a las 09:00, para verificar el saldo de la cuenta.");
   descLines.push("Recordatorio generado por Casa Tracker. Si el vencimiento cambia, volvé a exportarlo desde la app.");
-  var warn=Math.max(0,parseInt(d.warnDays,10)||0);
   var lines=[
     "BEGIN:VEVENT",
     "UID:"+d.id+"@casa-tracker",
@@ -1589,9 +1591,11 @@ function dueEventLines(d, dtstamp){
   lines.push(
     "BEGIN:VALARM",
     "ACTION:DISPLAY",
-    "DESCRIPTION:"+icsEscape("Recordatorio: "+summary+" vence el "+fmtDate(d.date)+
-      ". Se descuenta de "+accountName(d.accountId,d.account)+"."),
-    "TRIGGER:"+(warn>0?("-P"+warn+"D"):"-PT0M"),
+    "DESCRIPTION:"+icsEscape("Mañana vence "+d.name+(amountTxt?(" ("+amountTxt+")"):"")+
+      ". Verificá el saldo en "+accountName(d.accountId,d.account)+"."),
+    /* Siempre un día antes del vencimiento (09:00), sin importar warnDays:
+       vence el 15 -> avisa el 14, para verificar saldos. */
+    "TRIGGER:-P1D",
     "END:VALARM",
     "END:VEVENT"
   );
@@ -1619,8 +1623,8 @@ function exportDuesICS(dues, filename){
   }
   download(filename, buildCalendarICS(list), "text/calendar;charset=utf-8");
   toast(list.length===1
-    ? "Archivo de calendario descargado: abrilo con el calendario del teléfono para importarlo."
-    : "Archivo descargado con "+list.length+" vencimientos: abrilo con el calendario del teléfono para importarlo.");
+    ? "Archivo de calendario descargado: abrilo con el calendario del teléfono para importarlo. Te avisará un día antes del vencimiento."
+    : "Archivo descargado con "+list.length+" vencimientos: abrilo con el calendario del teléfono para importarlo. Te avisará un día antes de cada uno.");
   return true;
 }
 
