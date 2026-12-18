@@ -594,7 +594,7 @@ var ui = {
   tab:"inicio",
   month: todayStr().slice(0,7),
   search:"", filterType:"todos", filterCat:"todas",
-  accountsExpanded:{inicio:false, reporte:false, backup:false}
+  accountsExpanded:{inicio:false, reporte:false}
 };
 
 /* ---------- Cálculos ---------- */
@@ -1305,7 +1305,6 @@ function renderBackup(){
     '<p class="small muted">Guardá el archivo JSON en un lugar seguro (Drive, mail a vos mismo, etc.). '+
     'Al importar podés reemplazar todo o fusionar sin duplicar.</p></div>';
 
-  html+=balancesCardHtml(false,"backup");
   html+='<div class="card"><h2>Presupuestos mensuales por categoría</h2>'+
     '<p class="small muted" style="margin-top:0">Dejá vacío si no querés límite. La app avisa al llegar al 80%.</p>'+
     state.categories.gasto.map(function(c){
