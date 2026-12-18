@@ -366,7 +366,7 @@
 
 var LS_KEY = "casa-tracker-v1";
 /* Versión visible (pie de la pestaña Backup): actualizar solo acá. */
-var APP_VERSION = {number:"14", date:"18/12/2026"};
+var APP_VERSION = {number:"15", date:"18/12/2026"};
 var MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
 var MAX_BANKS = 10;
 var MAX_AMOUNT = 100000000; /* techo absurdo: protege de backups dañados sin tocar datos reales */
@@ -749,19 +749,24 @@ function sanitizeState(raw, report){
     raw.deletions.forEach(function(d){
       if(!d || typeof d!=="object") return;
       var kind=String(d.kind||"");
-      if(["movement","due","template","category","budget"].indexOf(kind)===-1) return;
+      if(["movement","due","template","category","budget","account"].indexOf(kind)===-1) return;
       var entry={kind:kind,
         id:d.id?String(d.id):null,
         type:(d.type==="ingreso"?"ingreso":(d.type==="gasto"?"gasto":null)),
         name:d.name?String(d.name).trim():null,
         category:d.category?String(d.category).trim():null,
         replacement:d.replacement?String(d.replacement).trim():null,
+        /* Cuenta eliminada (v15): tipo banco/Efectivo para poder
+           reconocerla al fusionar aunque cambie el ID. */
+        accountKind:(d.accountKind==="efectivo"||d.type==="efectivo")?"efectivo"
+          :((d.accountKind==="banco"||d.type==="banco")?"banco":null),
         label:d.label?String(d.label).slice(0,120):null,
         deletedAt:(d.deletedAt && !isNaN(Date.parse(d.deletedAt)))
           ? d.deletedAt : new Date(0).toISOString()};
       if((kind==="movement"||kind==="due"||kind==="template") && !entry.id) return;
       if(kind==="category" && (!entry.type || !entry.name)) return;
       if(kind==="budget" && !entry.category) return;
+      if(kind==="account" && !entry.id && !entry.name) return;
       var key=deletionKey(entry);
       if(delSeen[key]){
         var prev=delList[delSeen[key]-1];
@@ -779,6 +784,10 @@ function sanitizeState(raw, report){
         return normalizeName(c)===normalizeName(d.name); });
       if(d.kind==="budget") return !Object.keys(st.budgets).some(function(c){
         return normalizeName(c)===normalizeName(d.category); });
+      if(d.kind==="account") return !st.accounts.some(function(a){
+        return (d.id && a.id===d.id) ||
+          (d.name && normalizeName(a.name)===normalizeName(d.name));
+      });
       return true;
     }).slice(-5000);
   }
@@ -854,7 +863,38 @@ function deletionKey(d){
   if(!d) return "";
   if(d.kind==="category") return "category|"+d.type+"|"+normalizeName(d.name);
   if(d.kind==="budget") return "budget|"+normalizeName(d.category);
+  if(d.kind==="account")
+    return "account|"+(d.id?("id:"+d.id):("name:"+normalizeName(d.name)));
   return d.kind+"|"+d.id;
+}
+/* ¿Este tombstone de cuenta corresponde a esta cuenta? Identidad por
+   ID, por nombre (sin mayúsculas ni acentos) o, para Efectivo, por ser
+   la cuenta Efectivo aunque haya cambiado el ID/nombre. */
+function accountDeletionMatches(d, acct){
+  if(!d || d.kind!=="account" || !acct) return false;
+  if(d.id && acct.id===d.id) return true;
+  if(d.name && normalizeName(acct.name)===normalizeName(d.name)) return true;
+  if(d.accountKind==="efectivo" && acct.kind==="efectivo") return true;
+  return false;
+}
+function findAccountDeletion(list, acct){
+  return (list||[]).filter(function(d){
+    return accountDeletionMatches(d,acct);
+  })[0]||null;
+}
+/* Al crear/restaurar/renombrar una cuenta, su tombstone deja de valer:
+   la cuenta nueva con ese nombre/ID no queda bloqueada. */
+function clearAccountDeletions(acct){
+  if(!Array.isArray(state.deletions) || !acct) return;
+  state.deletions=state.deletions.filter(function(d){
+    return !accountDeletionMatches(d,acct);
+  });
+}
+function recordAccountDeletion(acct){
+  return recordDeletion("account",{id:acct.id, name:acct.name,
+    accountKind:acct.kind==="efectivo"?"efectivo":"banco",
+    label:"cuenta «"+acct.name+"»"+
+      (acct.kind==="efectivo"?" (Efectivo)":" (banco)")});
 }
 function findDeletion(list, probe){
   var key=deletionKey(probe);
@@ -865,7 +905,8 @@ function recordDeletion(kind, opts){
   if(!Array.isArray(state.deletions)) state.deletions=[];
   var entry={kind:kind, id:opts.id||null, type:opts.type||null,
     name:opts.name||null, category:opts.category||null,
-    replacement:opts.replacement||null, label:opts.label||null,
+    replacement:opts.replacement||null,
+    accountKind:opts.accountKind||null, label:opts.label||null,
     deletedAt:new Date().toISOString()};
   var key=deletionKey(entry);
   state.deletions=state.deletions.filter(function(d){ return deletionKey(d)!==key; });
@@ -876,7 +917,7 @@ function recordDeletion(kind, opts){
 function clearDeletion(kind, opts){
   if(!Array.isArray(state.deletions)) return;
   var probe={kind:kind}; opts=opts||{};
-  ["id","type","name","category"].forEach(function(k){ probe[k]=opts[k]||null; });
+  ["id","type","name","category","accountKind"].forEach(function(k){ probe[k]=opts[k]||null; });
   var key=deletionKey(probe);
   state.deletions=state.deletions.filter(function(d){ return deletionKey(d)!==key; });
 }
@@ -887,7 +928,25 @@ function deletionLabel(d){
   if(d.kind==="template") return "frecuente";
   if(d.kind==="category") return "categoría «"+d.name+"»";
   if(d.kind==="budget") return "presupuesto de «"+d.category+"»";
+  if(d.kind==="account") return "cuenta «"+(d.name||d.id)+"»";
   return "registro";
+}
+/* Fecha legible de un tombstone / exportación (v15): siempre visible
+   en el plan de fusión, nunca un borrado viejo aplicado en silencio. */
+function deletionDateLabel(d){
+  var t=d && d.deletedAt ? Date.parse(d.deletedAt) : NaN;
+  if(isNaN(t) || t<=0) return "fecha de borrado no registrada";
+  var dt=new Date(t);
+  return "borrado el "+pad2(dt.getDate())+"/"+pad2(dt.getMonth()+1)+"/"+dt.getFullYear()+
+    " a las "+pad2(dt.getHours())+":"+pad2(dt.getMinutes());
+}
+function exportedAtLabel(iso){
+  var t=iso?Date.parse(iso):NaN;
+  if(isNaN(t) || t<=0)
+    return "sin fecha de exportación registrada (backup viejo o editado a mano)";
+  var dt=new Date(t);
+  return "exportado el "+pad2(dt.getDate())+"/"+pad2(dt.getMonth()+1)+"/"+dt.getFullYear()+
+    " a las "+pad2(dt.getHours())+":"+pad2(dt.getMinutes());
 }
 /* ---------- Guardado fallido (v14): nunca éxito si save() dio false ---------- */
 function saveFailedMessage(what){
@@ -1040,32 +1099,99 @@ function installmentRemainingText(info){
   if(info.isLast) return "es la última cuota (falta solo esta)";
   return "faltan "+info.remaining+" cuotas incluida la próxima";
 }
-/* Estimado de vencimientos de un mes (v14, sin confusión):
-   - inMonth/total: ocurrencias que caen en el mes elegido.
-   - overdueBefore: ocurrencias impagas de meses anteriores al elegido
-     (p. ej. mensual €100 vencido el 20/11: en diciembre cae €100 y hay
-     €100 vencido anterior).
-   - pendingTotal: suma de ambos = pendiente hasta fin del mes elegido,
-     que es lo que descuenta el disponible real. Sin duplicar
-     ocurrencias ni pasar las cuotas restantes. */
-function duesEstimateForMonth(ym){
-  var inMonth=0, overdueBefore=0, items=[], overdueItems=[];
-  var paidKeys={};
+/* Ocurrencias de vencimientos pendientes hasta una fecha (v15).
+   Definición simple aprobada por Juan: el disponible real es
+   saldo actual − vencimientos pendientes hasta fin del mes actual.
+   Los movimientos futuros cargados NO entran en el cálculo (ni suman
+   ingresos futuros ni restan gastos futuros) y no hay mínimo
+   proyectado.
+   Una ocurrencia deja de estar pendiente solo cuando su pago ya está
+   reflejado en el saldo actual (gasto vinculado fechado hasta hoy).
+   Si el gasto vinculado está fechado a futuro —este mes o el
+   siguiente— el saldo todavía no lo restó, así que la ocurrencia se
+   sigue reservando una sola vez por el importe del vencimiento: no
+   se duplica con el gasto futuro y tampoco infla el disponible.
+   Esto también cubre el vencimiento que ya avanzó a la próxima
+   cuota/fecha por un pago fechado a futuro: la ocurrencia pagada a
+   futuro se reconstruye como pendiente hasta que el pago entra en
+   el saldo. Para meses pasados, el corte es fin de ese mes. */
+function collectPendingDueOccurrences(endDate){
+  var today=todayStr();
+  var cutoff=endDate<today?endDate:today;
+  var paymentsByKey={};
   state.movements.forEach(function(m){
-    if(m.dueId && m.dueDate) paidKeys[m.dueId+"|"+m.dueDate]=1;
+    if(m.type==="gasto" && m.dueId && m.dueDate){
+      var key=m.dueId+"|"+m.dueDate;
+      if(!paymentsByKey[key]) paymentsByKey[key]=[];
+      paymentsByKey[key].push(m);
+    }
   });
+  function paymentReflected(dueId, date){
+    var list=paymentsByKey[dueId+"|"+date]||[];
+    return list.some(function(m){ return m.date<=cutoff; });
+  }
+  function futurePayment(dueId, date){
+    var list=paymentsByKey[dueId+"|"+date]||[];
+    return list.filter(function(m){ return m.date>cutoff; })[0]||null;
+  }
+  var items=[], countedKeys={};
+  function addItem(due, date, accountId){
+    var key=due.id+"|"+date;
+    if(countedKeys[key]) return;
+    countedKeys[key]=1;
+    items.push({due:due, date:date,
+      amount:round2(Number(due.amount)||0),
+      accountId:accountId||due.accountId});
+  }
   activeDues().forEach(function(d){
     var step=freqMonths(d.freq), date=d.date, guard=0;
     var info=installmentInfo(d);
     var maxOccurrences=info?info.remaining:Infinity;
     var occurrence=0; /* 0 = próxima cuota cargada en d.date */
-    while(monthKeyOf(date)<=ym && occurrence<maxOccurrences && guard<2400){
-      if(d.lastPaidFor!==date && !paidKeys[d.id+"|"+date]){
-        if(monthKeyOf(date)===ym){ inMonth+=d.amount; items.push({due:d,date:date}); }
-        else { overdueBefore+=d.amount; overdueItems.push({due:d,date:date}); }
-      }
+    while(date<=endDate && occurrence<maxOccurrences && guard<2400){
+      var futurePay=futurePayment(d.id,date);
+      var paid=paymentReflected(d.id,date) ||
+        (d.lastPaidFor===date && !futurePay);
+      if(!paid)
+        addItem(d, date, futurePay?futurePay.accountId:d.accountId);
       if(step===0) break;
       date=addMonthsClamped(date,step,d.anchorDay); occurrence++; guard++;
+    }
+  });
+  /* Ocurrencia ya avanzada/cerrada por un pago fechado a futuro:
+     el vencimiento ya muestra la próxima fecha (o quedó finalizado),
+     pero el saldo actual todavía no restó ese pago. */
+  state.movements.forEach(function(m){
+    if(m.type!=="gasto" || !m.dueId || !m.dueDate) return;
+    if(m.date<=cutoff || m.dueDate>endDate) return;
+    if(countedKeys[m.dueId+"|"+m.dueDate]) return;
+    if(paymentReflected(m.dueId,m.dueDate)) return;
+    var due=state.dues.filter(function(d){ return d.id===m.dueId; })[0];
+    if(!due) return;
+    if(due.lastPaidFor===m.dueDate || due.date>m.dueDate || !due.active)
+      addItem(due, m.dueDate, m.accountId);
+  });
+  items.sort(function(a,b){
+    return a.date<b.date?-1:(a.date>b.date?1:0);
+  });
+  return items;
+}
+/* Estimado de vencimientos de un mes:
+   - inMonth/total: ocurrencias pendientes que caen en el mes elegido.
+   - overdueBefore: ocurrencias pendientes de meses anteriores al
+     elegido (p. ej. mensual €100 vencido el 20/11: en diciembre cae
+     €100 y hay €100 vencido anterior).
+   - pendingTotal: suma de ambos = pendiente hasta fin del mes
+     elegido. Solo cuando el mes elegido es el actual coincide con lo
+     que descuenta el disponible real de Inicio. */
+function duesEstimateForMonth(ym){
+  var y=+ym.slice(0,4), m=+ym.slice(5,7);
+  var endDate=y+"-"+pad2(m)+"-"+pad2(daysInMonth(y,m));
+  var inMonth=0, overdueBefore=0, items=[], overdueItems=[];
+  collectPendingDueOccurrences(endDate).forEach(function(it){
+    if(monthKeyOf(it.date)===ym){ inMonth=round2(inMonth+it.amount); items.push(it); }
+    else if(monthKeyOf(it.date)<ym){
+      overdueBefore=round2(overdueBefore+it.amount); overdueItems.push(it);
     }
   });
   return {total:round2(inMonth), inMonth:round2(inMonth),
@@ -1115,7 +1241,8 @@ function movementDeltaFor(m, accountId){
   }
   return 0;
 }
-/* Saldo actual: inicial + movimientos hasta hoy. Futuros aparte (proyectado). */
+/* Saldo actual: inicial + movimientos hasta hoy. Los movimientos
+   futuros cargados no entran en el saldo actual ni en el disponible. */
 function accountBalance(accountId){
   var a=accountById(accountId);
   var initial=a?Number(a.initialBalance)||0:0;
@@ -1131,113 +1258,39 @@ function accountBalance(accountId){
 function totalBalance(){
   return round2(state.accounts.reduce(function(acc,a){ return acc+accountBalance(a.id).current; },0));
 }
-/* Disponible real prudente: saldo actual menos TODAS las ocurrencias
-   de vencimientos activos impagos hasta fin del mes actual (incluye
-   vencidos y ocurrencias recurrentes adicionales que caigan hasta
-   fin de mes, respetando frecuencia, anchorDay y cuotas restantes),
-   más el neto de movimientos futuros ya cargados hasta fin de mes
-   (ingresos/entrantes suman; gastos/salientes restan). Un vencimiento
-   ya pagado no se descuenta otra vez, y un gasto futuro vinculado a
-   una ocurrencia contada no se duplica. */
+/* Disponible real (v15, definición de Juan):
+   saldo actual − vencimientos pendientes hasta fin del mes actual,
+   por cuenta y total. Sin movimientos futuros cargados y sin mínimo
+   proyectado: lo único que se resta es el pendiente de vencimientos
+   (vencidos impagos y ocurrencias que caen de nuevo hasta fin de
+   mes, respetando frecuencia, anchorDay y cuotas restantes). */
 function pendingDuesUntilMonthEnd(refDate){
   var ref=parseDate(refDate||todayStr())||parseDate(todayStr());
   var endDate=ref.y+"-"+pad2(ref.m)+"-"+pad2(daysInMonth(ref.y,ref.m));
-  var today=todayStr();
-  var paidKeys={};
-  state.movements.forEach(function(m){
-    if(m.dueId && m.dueDate) paidKeys[m.dueId+"|"+m.dueDate]=1;
-  });
-  var items=[], byAccount={}, total=0, variableCount=0, zeroCount=0, dueIds={};
-  activeDues().forEach(function(d){
-    var step=freqMonths(d.freq);
-    var info=installmentInfo(d);
-    var maxOcc=info?info.remaining:Infinity;
-    var date=d.date, occ=0, guard=0;
-    while(date<=endDate && occ<maxOcc && guard<2400){
-      if(d.lastPaidFor!==date && !paidKeys[d.id+"|"+date]){
-        var amt=round2(Number(d.amount)||0);
-        items.push({due:d, date:date, amount:amt});
-        dueIds[d.id]=1;
-        total=round2(total+amt);
-        byAccount[d.accountId]=round2((byAccount[d.accountId]||0)+amt);
-        if(d.fixedVar==="variable") variableCount++;
-        if(amt===0) zeroCount++;
-      }
-      if(step===0) break;
-      date=addMonthsClamped(date,step,d.anchorDay);
-      occ++; guard++;
-    }
-  });
-  var countedKeys={};
-  items.forEach(function(it){ countedKeys[it.due.id+"|"+it.date]=1; });
-  var futureByAccount={}, futureTotal=0, futureCount=0, futureItems=[];
-  state.movements.forEach(function(m){
-    if(m.date<=today || m.date>endDate) return;
-    if(m.dueId && m.dueDate && countedKeys[m.dueId+"|"+m.dueDate]) return;
-    futureCount++;
-    state.accounts.forEach(function(a){
-      var delta=movementDeltaFor(m,a.id);
-      if(delta){
-        futureByAccount[a.id]=round2((futureByAccount[a.id]||0)+delta);
-        futureItems.push({date:m.date, accountId:a.id, delta:delta, label:m.desc||m.category});
-      }
-    });
-  });
-  Object.keys(futureByAccount).forEach(function(k){
-    futureTotal=round2(futureTotal+futureByAccount[k]);
-  });
-  /* Mínimo proyectado intermedio (v14): línea de tiempo cronológica
-     desde el saldo actual, con vencimientos impagos (los vencidos
-     cuentan hoy, porque ya hay que pagarlos) y movimientos futuros
-     cargados, sin duplicar pagos vinculados. El mismo día se aplican
-     primero los egresos y después los ingresos (criterio prudente).
-     Así, saldo €100 con vencimiento €150 el 20 y sueldo €1.000 el 28
-     da disponible a fin de mes €950 pero mínimo −€50 el 20. */
-  var events=[];
+  var items=collectPendingDueOccurrences(endDate);
+  var byAccount={}, total=0, variableCount=0, zeroCount=0, dueIds={};
   items.forEach(function(it){
-    if(it.amount) events.push({date:it.date<today?today:it.date, dueDate:it.date,
-      accountId:it.due.accountId, delta:-it.amount, label:it.due.name});
+    total=round2(total+it.amount);
+    byAccount[it.accountId]=round2((byAccount[it.accountId]||0)+it.amount);
+    dueIds[it.due.id]=1;
+    if(it.due.fixedVar==="variable") variableCount++;
+    if(it.amount===0) zeroCount++;
   });
-  futureItems.forEach(function(fi){ events.push(fi); });
-  events.sort(function(a,b){
-    if(a.date!==b.date) return a.date<b.date?-1:1;
-    return a.delta-b.delta; /* egresos antes que ingresos el mismo día */
-  });
-  function minimumFor(startBalance, accountId){
-    var bal=startBalance, min={amount:round2(bal), date:today};
-    events.forEach(function(ev){
-      if(accountId && ev.accountId!==accountId) return;
-      bal=round2(bal+ev.delta);
-      if(bal<min.amount) min={amount:bal, date:ev.date};
-    });
-    return min;
-  }
-  var minimumByAccount={};
-  state.accounts.forEach(function(a){
-    minimumByAccount[a.id]=minimumFor(accountBalance(a.id).current, a.id);
-  });
-  var minimumTotal=minimumFor(totalBalance(), null);
   return {items:items, total:total, byAccount:byAccount, endDate:endDate,
     month:ref.y+"-"+pad2(ref.m), dueCount:Object.keys(dueIds).length,
-    variableCount:variableCount, zeroCount:zeroCount,
-    futureByAccount:futureByAccount, futureTotal:futureTotal, futureCount:futureCount,
-    minimum:{total:minimumTotal, byAccount:minimumByAccount}};
+    variableCount:variableCount, zeroCount:zeroCount};
 }
 function accountAvailable(accountId, pending){
   var p=pending||pendingDuesUntilMonthEnd();
   var bal=accountBalance(accountId).current;
   var pend=round2(p.byAccount[accountId]||0);
-  var fut=round2((p.futureByAccount||{})[accountId]||0);
-  return {balance:bal, pending:pend, future:fut, available:round2(bal-pend+fut),
-    minimum:(p.minimum&&p.minimum.byAccount[accountId])||null};
+  return {balance:bal, pending:pend, available:round2(bal-pend)};
 }
 function availableTotal(pending){
   var p=pending||pendingDuesUntilMonthEnd();
   var bal=totalBalance();
-  var fut=round2(p.futureTotal||0);
-  return {balance:bal, pending:p.total, future:fut,
-    available:round2(bal-p.total+fut),
-    minimum:(p.minimum&&p.minimum.total)||null};
+  return {balance:bal, pending:p.total,
+    available:round2(bal-p.total)};
 }
 function hasAnyData(){
   if(state.movements.length||state.dues.length||state.templates.length) return true;
@@ -1306,19 +1359,13 @@ function defaultAccountId(){
 function accountRowHtml(a, withMonth, pending){
   var b=accountBalance(a.id);
   var meta="Saldo inicial "+eur(b.initial);
-  if(b.future) meta+=" · con movimientos futuros: "+eur(b.projected);
   if(pending){
     var av=accountAvailable(a.id,pending);
     meta+='<br><span class="avail-line '+(av.available<0?"neg":"pos")+'">Disponible real: '+
       eur(av.available)+"</span>"+
-      " (vencimientos pendientes: "+eur(av.pending)+
-      (av.future?(" · movimientos futuros netos: "+(av.future>0?"+":"−")+eur(Math.abs(av.future))):"")+")"+
-      (av.available<0?" ⚠ no alcanza para los vencimientos de esta cuenta":"")+
-      ((av.minimum && (av.minimum.amount<av.available || av.minimum.amount<0))
-        ? '<br><span class="avail-line '+(av.minimum.amount<0?"neg":"")+'">Mínimo proyectado: '+
-          eur(av.minimum.amount)+" el "+fmtDate(av.minimum.date)+"</span>"+
-          (av.minimum.amount<0?" ⚠ ese día faltaría saldo en esta cuenta":"")
-        : "");
+      " (saldo actual "+eur(av.balance)+
+      " − vencimientos pendientes hasta fin de mes "+eur(av.pending)+")"+
+      (av.available<0?" ⚠ no alcanza para los vencimientos de esta cuenta":"");
   }
   if(withMonth){
     var st=accountMonthStats(a.id, ui.month);
@@ -1372,17 +1419,13 @@ function balancesCardHtml(withMonth, context){
     html+='<div class="avail-box'+(avT.available<0?" neg-box":"")+'">'+
       '<div class="avail-head"><span class="lbl">💶 Disponible real</span>'+
       '<span class="v '+(avT.available<0?"neg":"")+'">'+eur(avT.available)+"</span></div>"+
-      '<div class="detail">Saldo acumulado '+eur(avT.balance)+
+      '<div class="detail">Saldo actual '+eur(avT.balance)+
       " − vencimientos pendientes hasta fin de "+esc(monthLabel(pending.month))+
       " ("+fmtDate(pending.endDate)+"): <b>"+eur(avT.pending)+"</b>"+
       (pending.items.length
         ? (" ("+pending.items.length+" pago(s) de "+pending.dueCount+" vencimiento(s), "+
            "incluye vencidos impagos y cuotas que caen de nuevo este mes)")
         : " (ninguno)")+
-      (pending.futureCount
-        ? (" "+(avT.future>=0?"+":"−")+" movimientos futuros ya cargados hasta fin de mes: <b>"+
-           eur(Math.abs(avT.future))+"</b> neto ("+pending.futureCount+" movimiento(s))")
-        : "")+
       " = <b>"+eur(avT.available)+"</b>."+
       (pending.variableCount
         ? " "+pending.variableCount+" pago(s) son de importe variable: el descuento es estimado."
@@ -1391,17 +1434,6 @@ function balancesCardHtml(withMonth, context){
         ? " ⚠ "+pending.zeroCount+" vencimiento(s) sin importe cargado no descuentan nada: cargales el estimado para un disponible real."
         : "")+
       (avT.available<0?" <b>⚠ El disponible queda negativo: revisá qué cuenta necesita saldo.</b>":"")+
-      (avT.minimum
-        ? "<br><b>Mínimo proyectado hasta fin de mes: "+eur(avT.minimum.amount)+
-          " el "+fmtDate(avT.minimum.date)+"</b>"+
-          (avT.minimum.date===todayStr() && avT.minimum.amount>=avT.available
-            ? " (hoy: no baja de ahí en lo que queda del mes)."
-            : " (el punto más bajo en el camino, contando vencimientos y movimientos futuros en orden; el mismo día primero egresos).")+
-          (avT.minimum.amount<0 && avT.available>=0
-            ? " <b>⚠ Aunque a fin de mes alcance, ese día faltaría saldo: adelantá un ingreso o cubrí la cuenta antes.</b>"
-            : (avT.minimum.amount<0
-              ? " <b>⚠ Ese día faltaría saldo: revisá qué cuenta necesita cobertura.</b>" : ""))
-        : "")+
       "</div></div>";
   }
   visibleActive.forEach(function(a){ html+=accountRowHtml(a,withMonth,pending); });
@@ -1647,7 +1679,8 @@ function renderInicio(){
         ' movimiento(s) futuro(s) ya cargado(s) en este mes (neto '+
         (futureNet>=0?"+":"−")+eur(Math.abs(futureNet))+
         '): todavía no entraron ni salieron, así que el balance y el ahorro son <b>proyectados</b>, no realizados. '+
-        'El saldo acumulado de abajo es a hoy.</div>'
+        'El saldo actual y el disponible real de abajo no incluyen estos movimientos futuros: '+
+        'el disponible es saldo actual − vencimientos pendientes hasta fin de mes.</div>'
       : "")+
     '<div class="inc-exp"><div class="box"><div class="t">Ingresos</div><div class="v">'+eur(t.income)+'</div></div>'+
     '<div class="box"><div class="t">Gastos</div><div class="v">'+eur(t.expense)+'</div></div></div></div>';
@@ -1832,17 +1865,28 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Vencidos</div><div class="v '+(overdue.length?"neg":"")+'">'+overdue.length+"</div></div>"+
     '<div class="t"><div class="k">Próximos 7 días</div><div class="v">'+next7.length+"</div></div>"+
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
-    '<div class="info-box">💶 <b>Pendiente hasta fin de '+esc(MESES[+ui.month.slice(5,7)-1])+
+    '<div class="info-box">💶 <b>Pendiente hasta fin de '+esc(monthLabel(ui.month))+
     ": "+eur(est.pendingTotal)+"</b> = "+eur(est.inMonth)+" que cae en "+
-    esc(MESES[+ui.month.slice(5,7)-1])+
+    esc(monthLabel(ui.month))+
     (est.overdueBefore>0
       ? " + <b>"+eur(est.overdueBefore)+"</b> "+
         (ui.month<=today.slice(0,7)
           ? "vencido de meses anteriores, todavía impago"
-          : "de meses anteriores a "+esc(MESES[+ui.month.slice(5,7)-1])+
-            " (incluye vencidos impagos y lo que cae antes)")+
-        ". El disponible real de Inicio descuenta el total pendiente, no solo lo del mes."
-      : ", sin vencidos anteriores impagos.")+
+          : "de meses anteriores a "+esc(monthLabel(ui.month))+
+            " (incluye vencidos impagos y lo que cae antes)")
+      : ", sin vencidos anteriores impagos")+
+    ". "+
+    (ui.month===today.slice(0,7)
+      ? "El disponible real de Inicio descuenta este total pendiente (saldo actual − pendiente hasta fin de este mes), no solo lo que cae en el mes."
+      : (ui.month>today.slice(0,7)
+        ? "Ojo: el disponible real de Inicio <b>no</b> descuenta este total hasta fin de "+
+          esc(monthLabel(ui.month))+
+          ": descuenta solo los vencimientos pendientes hasta fin del mes actual ("+
+          esc(monthLabel(today.slice(0,7)))+"). Este número es la proyección de vencimientos hasta fin de "+
+          esc(monthLabel(ui.month))+" si no se paga nada antes."
+        : "El disponible real de Inicio descuenta los vencimientos pendientes hasta fin del mes actual ("+
+          esc(monthLabel(today.slice(0,7)))+
+          "), no solo hasta fin de "+esc(monthLabel(ui.month))+"."))+
     "</div>"+
     '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
     '<button type="button" class="btn teal" data-action="export-ics-all">📅 Exportar todos como .ics</button></div>'+
@@ -3376,6 +3420,7 @@ function accountsForm(focusId){
       if(amountRangeError(initial)) return fieldError(sheet,amountRangeError(initial));
       var acct=accountById(id); if(!acct) return;
       acct.name=name; acct.initialBalance=round2(initial);
+      clearAccountDeletions(acct); /* renombrar a un nombre borrado lo rehabilita */
       state.movements.forEach(function(m){
         if(m.accountId===id) m.account=name;
         if(m.toAccountId===id) m.toAccount=name;
@@ -3444,6 +3489,7 @@ function accountsForm(focusId){
     var last=state.accounts[state.accounts.length-1];
     if(last && isCashAccount(last)) state.accounts.splice(state.accounts.length-1,0,acct);
     else state.accounts.push(acct);
+    clearAccountDeletions(acct); /* cuenta nueva: no queda bloqueada por un borrado viejo */
     refresh(acct.id,"Banco «"+name+"» agregado ("+bankCount()+"/"+MAX_BANKS+") con saldo inicial "+eur(initial)+".");
   });
   var addCashBtn=sheet.querySelector("[data-acct-add-cash]");
@@ -3458,6 +3504,7 @@ function accountsForm(focusId){
     var acct={id:"efectivo", name:name, kind:"efectivo", archived:false, initialBalance:round2(initial)};
     if(accountById(acct.id)) acct.id=uid();
     state.accounts.push(acct);
+    clearAccountDeletions(acct);
     refresh(acct.id,"Efectivo «"+name+"» agregado con saldo inicial "+eur(initial)+". No cuenta dentro de los "+MAX_BANKS+" bancos.");
   });
 }
@@ -3575,10 +3622,23 @@ function deleteAccountForm(acct){
   });
   var confirmBtn=sheet.querySelector("[data-del-confirm]");
   if(confirmBtn) confirmBtn.addEventListener("click",function(){
+    var acctIndex=state.accounts.indexOf(acct);
     state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
+    recordAccountDeletion(acct);
+    var undoDeleteAccount=function(){
+      if(!accountById(acct.id))
+        state.accounts.splice(Math.min(acctIndex,state.accounts.length),0,acct);
+      clearAccountDeletions(acct);
+      if(save()){ renderAll(); accountsForm(acct.id);
+        toast("Cuenta «"+acct.name+"» recuperada."); }
+      else{ renderAll(); accountsForm(acct.id);
+        saveFailedToast("la recuperación de la cuenta «"+acct.name+"»"); }
+    };
     var savedDelAcct=save(); renderAll(); accountsForm();
-    if(savedDelAcct) toast("Cuenta «"+acct.name+"» eliminada. Quedan "+bankCount()+"/"+MAX_BANKS+" bancos.");
-    else saveFailedToast("la eliminación de la cuenta «"+acct.name+"»");
+    if(savedDelAcct) toast("Cuenta «"+acct.name+"» eliminada. Quedan "+bankCount()+"/"+MAX_BANKS+
+      " bancos. El borrado queda registrado: un backup viejo no la resucita al fusionar conservando lo actual.",
+      false, undoDeleteAccount);
+    else saveFailedToast("la eliminación de la cuenta «"+acct.name+"»", undoDeleteAccount);
   });
   var destSel=sheet.querySelector("#del-dest");
   function updateDestHint(){
@@ -3609,6 +3669,28 @@ function deleteAccountForm(acct){
         ", por encima del máximo permitido de "+eur(MAX_AMOUNT)+
         ". Ajustá los saldos iniciales antes de eliminar la cuenta.");
     var internalRemoved=0;
+    /* Foto para deshacer: cuenta, saldo inicial destino, registros
+       reasignados y transferencias internas quitadas. */
+    var acctIndex2=state.accounts.indexOf(acct);
+    var destInitialBefore=dest.initialBalance;
+    var affectedMovements=[], removedInternal=[];
+    state.movements.forEach(function(m, idx){
+      if(m.accountId===acct.id || m.toAccountId===acct.id){
+        var snap={mov:m, index:idx, accountId:m.accountId, account:m.account,
+          toAccountId:m.toAccountId, toAccount:m.toAccount};
+        affectedMovements.push(snap);
+        if(m.type==="transferencia" &&
+           ((m.accountId===acct.id&&m.toAccountId===dest.id)||
+            (m.accountId===dest.id&&m.toAccountId===acct.id)))
+          removedInternal.push(snap);
+      }
+    });
+    var affectedDues=state.dues.filter(function(d){
+      return d.accountId===acct.id; }).map(function(d){
+        return {due:d, accountId:d.accountId, account:d.account}; });
+    var affectedTemplates=state.templates.filter(function(t){
+      return t.accountId===acct.id; }).map(function(t){
+        return {tpl:t, accountId:t.accountId, account:t.account}; });
     state.movements=state.movements.filter(function(m){
       if(m.type==="transferencia" &&
          ((m.accountId===acct.id&&m.toAccountId===dest.id)||
@@ -3629,12 +3711,42 @@ function deleteAccountForm(acct){
     });
     dest.initialBalance=round2(dest.initialBalance+acct.initialBalance);
     state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
+    recordAccountDeletion(acct);
+    var undoReassignDelete=function(){
+      dest.initialBalance=destInitialBefore;
+      removedInternal.slice().sort(function(a,b){ return a.index-b.index; })
+        .forEach(function(snap){
+          if(!state.movements.some(function(m){ return m.id===snap.mov.id; }))
+            state.movements.splice(Math.min(snap.index,state.movements.length),0,snap.mov);
+          clearDeletion("movement",{id:snap.mov.id});
+        });
+      affectedMovements.forEach(function(snap){
+        snap.mov.accountId=snap.accountId; snap.mov.account=snap.account;
+        snap.mov.toAccountId=snap.toAccountId; snap.mov.toAccount=snap.toAccount;
+      });
+      affectedDues.forEach(function(snap){
+        snap.due.accountId=snap.accountId; snap.due.account=snap.account;
+      });
+      affectedTemplates.forEach(function(snap){
+        snap.tpl.accountId=snap.accountId; snap.tpl.account=snap.account;
+      });
+      if(!accountById(acct.id))
+        state.accounts.splice(Math.min(acctIndex2,state.accounts.length),0,acct);
+      clearAccountDeletions(acct);
+      if(save()){ renderAll(); accountsForm(acct.id);
+        toast("Cuenta «"+acct.name+"» recuperada con todo su historial."); }
+      else{ renderAll(); accountsForm(acct.id);
+        saveFailedToast("la recuperación de la cuenta «"+acct.name+"»"); }
+    };
     var savedReassign=save(); renderAll(); accountsForm(dest.id);
     if(savedReassign)
       toast("«"+acct.name+"» eliminado: todo pasó a «"+dest.name+
         "» y el saldo total se conservó ("+eur(totalBalance())+")."+
-        (internalRemoved?(" Se quitaron "+internalRemoved+" transferencia(s) interna(s) entre ambas cuentas."):""));
-    else saveFailedToast("la eliminación de «"+acct.name+"» con reasignación a «"+dest.name+"»");
+        (internalRemoved?(" Se quitaron "+internalRemoved+" transferencia(s) interna(s) entre ambas cuentas."):"")+
+        " El borrado queda registrado: un backup viejo no la resucita al fusionar conservando lo actual.",
+        false, undoReassignDelete);
+    else saveFailedToast("la eliminación de «"+acct.name+"» con reasignación a «"+dest.name+"»",
+      undoReassignDelete);
   });
 }
 
@@ -4022,6 +4134,132 @@ function showImportSummary(title, bodyHtml){
     '<div class="btn-stack"><button type="button" class="btn teal" data-close>Entendido</button></div>');
   sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
 }
+/* ---------- Fusión de cuentas: invariantes (v15) ----------
+   IDs únicos, máximo una cuenta Efectivo, al menos un banco activo.
+   Si hay más de 10 bancos se conservan todos (solo se bloquea agregar
+   nuevos hasta bajar de 10 eliminando), igual que al importar. */
+function uniqueAccountId(baseId, takenIds){
+  var id=String(baseId||uid());
+  if(!takenIds[id]) return id;
+  var n=2;
+  while(takenIds[id+"-"+n]) n++;
+  return id+"-"+n;
+}
+function uniqueAccountName(baseName, takenNames){
+  var name=String(baseName||"Cuenta").trim()||"Cuenta";
+  if(!takenNames[normalizeName(name)]) return name;
+  var n=2;
+  while(takenNames[normalizeName(name+" ("+n+")")]) n++;
+  return name+" ("+n+")";
+}
+function ensureAccountInvariants(){
+  var seenId={}, seenName={}, seenCash=false, clean=[];
+  state.accounts.forEach(function(a){
+    if(!a || !String(a.name||"").trim()) return;
+    if(seenId[a.id]) a.id=uniqueAccountId(a.id, seenId);
+    if(seenName[normalizeName(a.name)])
+      a.name=uniqueAccountName(a.name, seenName);
+    if(a.kind==="efectivo" && seenCash) a.kind="banco";
+    if(a.kind==="efectivo") seenCash=true;
+    seenId[a.id]=1; seenName[normalizeName(a.name)]=1;
+    clean.push(a);
+  });
+  state.accounts=clean;
+  var banks=state.accounts.filter(function(a){ return a.kind!=="efectivo"; });
+  if(!banks.length){
+    var takenIds={}, takenNames={};
+    state.accounts.forEach(function(a){
+      takenIds[a.id]=1; takenNames[normalizeName(a.name)]=1;
+    });
+    state.accounts.unshift({
+      id:uniqueAccountId("banco-1",takenIds),
+      name:uniqueAccountName("Banco 1",takenNames),
+      kind:"banco", archived:false, initialBalance:0});
+  }else if(!banks.some(function(a){ return !a.archived; })){
+    banks[0].archived=false;
+  }
+  /* Nombres denormalizados en registros: siempre el de la cuenta. */
+  state.movements.forEach(function(m){
+    var a=accountById(m.accountId); if(a) m.account=a.name;
+    var t=m.toAccountId?accountById(m.toAccountId):null;
+    if(t) m.toAccount=t.name;
+  });
+  state.dues.forEach(function(d){
+    var a=accountById(d.accountId); if(a) d.account=a.name;
+  });
+  state.templates.forEach(function(t){
+    var a=accountById(t.accountId); if(a) t.account=a.name;
+  });
+}
+/* Elimina una cuenta local reasignando todo a otra cuenta activa,
+   conservando saldo total e historial (mismo criterio que eliminar
+   desde Editar bancos). Devuelve {ok, dest, internalRemoved} o
+   {ok:false, reason} si no es seguro: nunca deja sin banco activo,
+   nunca duplica Efectivo y nunca pierde saldo en silencio. */
+function deleteLocalAccountSafely(acct){
+  if(!acct || !accountById(acct.id))
+    return {ok:false, reason:"la cuenta ya no existe"};
+  var others=state.accounts.filter(function(a){ return a.id!==acct.id; });
+  var otherBanks=others.filter(function(a){ return a.kind!=="efectivo"; });
+  if(acct.kind!=="efectivo" && !otherBanks.length)
+    return {ok:false, reason:"es el único banco y quedaría sin ningún banco"};
+  var dest=null;
+  /* Destino preferido: otro banco activo; si no hay, un banco
+     archivado que se reactiva; recién después Efectivo activo. */
+  dest=otherBanks.filter(function(a){ return !a.archived; })[0] ||
+       otherBanks[0] ||
+       others.filter(function(a){ return !a.archived; })[0] ||
+       others[0] || null;
+  if(!dest) return {ok:false, reason:"no hay otra cuenta a donde reasignar"};
+  if(amountRangeError(round2(dest.initialBalance+acct.initialBalance)))
+    return {ok:false, reason:"al reasignar, el saldo inicial de «"+dest.name+
+      "» superaría el máximo permitido de "+eur(MAX_AMOUNT)};
+  if(dest.archived && dest.kind!=="efectivo") dest.archived=false;
+  if(dest.archived && acct.kind!=="efectivo" &&
+     !others.some(function(a){ return a.kind!=="efectivo" && !a.archived; }))
+    return {ok:false, reason:"quedaría sin ningún banco activo"};
+  var internalRemoved=0;
+  state.movements=state.movements.filter(function(m){
+    if(m.type==="transferencia" &&
+       ((m.accountId===acct.id&&m.toAccountId===dest.id)||
+        (m.accountId===dest.id&&m.toAccountId===acct.id))){
+      internalRemoved++;
+      recordDeletion("movement",{id:m.id,
+        label:"transferencia interna entre «"+acct.name+"» y «"+dest.name+"»"});
+      return false;
+    }
+    if(m.accountId===acct.id){ m.accountId=dest.id; m.account=dest.name; }
+    if(m.toAccountId===acct.id){ m.toAccountId=dest.id; m.toAccount=dest.name; }
+    return true;
+  });
+  state.dues.forEach(function(d){
+    if(d.accountId===acct.id){ d.accountId=dest.id; d.account=dest.name; }
+  });
+  state.templates.forEach(function(t){
+    if(t.accountId===acct.id){ t.accountId=dest.id; t.account=dest.name; }
+  });
+  dest.initialBalance=round2(dest.initialBalance+acct.initialBalance);
+  state.accounts=state.accounts.filter(function(a){ return a.id!==acct.id; });
+  ensureAccountInvariants();
+  return {ok:true, dest:dest, internalRemoved:internalRemoved};
+}
+/* ¿El vencimiento ya quedó revertido respecto de este pago? (p. ej.
+   la otra copia borró el pago, revirtió la cuota y el archivo trae
+   el vencimiento ya en la cuota pendiente). En ese caso borrar el
+   gasto por fusión no necesita revertir de nuevo. */
+function dueAlreadyRevertedForPayment(mov, due){
+  if(!mov || !due || mov.dueId!==due.id || !mov.dueDate) return false;
+  if(due.date!==mov.dueDate || !due.active || due.finished) return false;
+  if(due.lastPaidFor===mov.dueDate) return false;
+  if(validInstallments(mov.installmentCurrent,mov.installmentTotal)){
+    if(Number(due.installmentCurrent)!==Number(mov.installmentCurrent) ||
+       Number(due.installmentTotal)!==Number(mov.installmentTotal)) return false;
+  }
+  var laterPayment=state.movements.some(function(m){
+    return m.dueId===due.id && m.dueDate && m.dueDate>mov.dueDate;
+  });
+  return !laterPayment;
+}
 /* Plan de fusión: nada se pisa en silencio. Registros con el mismo ID
    y contenido distinto, cuentas con diferencias (nombre, archivado,
    saldo inicial, tipo banco/Efectivo y orden) y presupuestos distintos
@@ -4045,19 +4283,61 @@ function buildMergePlan(clean){
     localDeletionConflicts:[], /* borrados acá, vivos en el archivo */
     suppressedMovementIds:{}, suppressedDueIds:{}, suppressedTemplateIds:{},
     suppressedCategories:[], suppressedBudgets:[],
+    suppressedAccountIds:{}, accountDeletionConflicts:[],
+    localAccountDeletionConflicts:[], accountCollisionNotes:[],
+    paymentDeletionIssues:[],
+    resultingBankCount:bankCount(),
     skipped:[]};
   var nameById={};
   state.accounts.forEach(function(a){ nameById[a.id]=a.name; });
-  var matchedLocalIds=[];
+  var localDeletionsAll=Array.isArray(state.deletions)?state.deletions:[];
+  /* Cuentas borradas en esta copia que el archivo trae vivas (v15):
+     no se emparejan con ninguna cuenta local ni resucitan si Juan
+     conserva lo actual. Si una cuenta viva local tiene el mismo ID,
+     manda la cuenta viva (identidad exacta). */
+  var suppressedImportedAccounts={};
   clean.accounts.forEach(function(a){
-    var local=accountById(a.id) ||
-      state.accounts.filter(function(x){
-        return normalizeName(x.name)===normalizeName(a.name);
-      })[0] ||
-      (a.kind==="efectivo" ? cashAccount() : null);
+    if(accountById(a.id)) return;
+    var del=findAccountDeletion(localDeletionsAll, a);
+    if(del) suppressedImportedAccounts[a.id]=del;
+  });
+  /* Emparejamiento uno-a-uno determinista (v15, crítico):
+     1) ID exacto, 2) nombre solo si esa cuenta local no fue
+     reclamada, 3) Efectivo solo si no fue reclamada. Dos cuentas
+     importadas jamás se emparejan con la misma cuenta local: la
+     segunda entra como cuenta nueva con ID/nombre únicos, sin
+     duplicar el objeto local ni contar su saldo dos veces. */
+  var claimedLocalIds={}, matchedByImportedId={};
+  function claim(a, local){
+    if(!local || claimedLocalIds[local.id] || matchedByImportedId[a.id]) return false;
+    claimedLocalIds[local.id]=1;
+    matchedByImportedId[a.id]=local;
+    return true;
+  }
+  clean.accounts.forEach(function(a){
+    if(suppressedImportedAccounts[a.id]) return;
+    claim(a, accountById(a.id));
+  });
+  clean.accounts.forEach(function(a){
+    if(suppressedImportedAccounts[a.id] || matchedByImportedId[a.id]) return;
+    claim(a, state.accounts.filter(function(x){
+      return normalizeName(x.name)===normalizeName(a.name);
+    })[0]);
+  });
+  clean.accounts.forEach(function(a){
+    if(suppressedImportedAccounts[a.id] || matchedByImportedId[a.id]) return;
+    if(a.kind==="efectivo") claim(a, cashAccount());
+  });
+  var matchedLocalIds=Object.keys(claimedLocalIds);
+  var takenIds={}, takenNames={};
+  state.accounts.forEach(function(a){
+    takenIds[a.id]=1; takenNames[normalizeName(a.name)]=1;
+  });
+  var plannedCash=!!cashAccount();
+  clean.accounts.forEach(function(a){
+    var local=matchedByImportedId[a.id]||null;
     if(local){
       plan.acctMap[a.id]=local.id;
-      matchedLocalIds.push(local.id);
       var diffs=[];
       if(local.name!==a.name)
         diffs.push("nombre «"+local.name+"» → «"+a.name+"»");
@@ -4067,54 +4347,105 @@ function buildMergePlan(clean){
         diffs.push("saldo inicial "+eur(local.initialBalance)+" → "+eur(a.initialBalance));
       var localKind=local.kind==="efectivo"?"efectivo":"banco";
       var importedKind=a.kind==="efectivo"?"efectivo":"banco";
-      var kindBlocked=null;
-      if(localKind!==importedKind){
-        if(importedKind==="efectivo"){
-          var otherCash=state.accounts.some(function(x){
-            return x.id!==local.id && x.kind==="efectivo"; }) ||
-            clean.accounts.some(function(x){
-              return x.id!==a.id && x.kind==="efectivo" && !plan.acctMap[x.id]; });
-          var activeBanksAfter=state.accounts.filter(function(x){
-            return x.kind!=="efectivo" && !x.archived && x.id!==local.id; }).length;
-          if(otherCash)
-            kindBlocked="ya hay una cuenta Efectivo y no puede haber dos";
-          else if(activeBanksAfter<1 && !a.archived)
-            kindBlocked="quedaría sin ningún banco activo";
-          else if(state.accounts.filter(function(x){
-              return x.kind!=="efectivo" && x.id!==local.id; }).length<1)
-            kindBlocked="quedaría sin ningún banco";
-        }else{
-          var banksAfter=bankCount()+1+
-            plan.newAccounts.filter(function(x){return x.kind!=="efectivo";}).length;
-          if(banksAfter>MAX_BANKS)
-            kindBlocked="superaría el máximo de "+MAX_BANKS+" bancos";
-        }
+      if(localKind!==importedKind)
         diffs.push("tipo "+(localKind==="efectivo"?"Efectivo":"banco")+" → "+
-          (importedKind==="efectivo"?"Efectivo":"banco")+
-          (kindBlocked
-            ? " (⚠ este cambio de tipo no se puede aplicar: "+kindBlocked+
-              "; se conserva el tipo actual y no se pierde saldo ni historial)"
-            : ""));
-      }
+          (importedKind==="efectivo"?"Efectivo":"banco"));
       if(diffs.length) plan.accountDiffs.push({local:local, imported:a, diffs:diffs,
-        kindBlocked:kindBlocked});
+        kindBlocked:null, kindDiffIndex:(localKind!==importedKind?diffs.length-1:-1)});
     }else{
-      plan.acctMap[a.id]=a.id;
-      plan.newAccounts.push(a);
-      nameById[a.id]=a.name;
+      var kind=a.kind==="efectivo"?"efectivo":"banco";
+      var kindNote=null;
+      if(kind==="efectivo" && plannedCash){
+        kind="banco";
+        kindNote="ya hay una cuenta Efectivo, así que entra como banco para no duplicar Efectivo";
+      }
+      if(kind==="efectivo") plannedCash=true;
+      var newId=uniqueAccountId(a.id, takenIds);
+      var newName=uniqueAccountName(a.name, takenNames);
+      var na={id:newId, name:newName, kind:kind,
+        archived:!!a.archived, initialBalance:a.initialBalance};
+      takenIds[newId]=1; takenNames[normalizeName(newName)]=1;
+      plan.acctMap[a.id]=newId;
+      plan.newAccounts.push(na);
+      nameById[newId]=newName;
+      if(newId!==a.id || newName!==a.name || kindNote){
+        plan.accountCollisionNotes.push("cuenta importada «"+a.name+"»"+
+          (newName!==a.name?(" entra como «"+newName+"»"):"")+
+          (newId!==a.id?" con un ID único nuevo":"")+
+          (kindNote?(": "+kindNote):"")+
+          ", sin perder su saldo inicial ("+eur(a.initialBalance)+") ni su historial");
+      }
+      var suppressedDel=suppressedImportedAccounts[a.id];
+      if(suppressedDel){
+        plan.suppressedAccountIds[a.id]=suppressedDel;
+        plan.localAccountDeletionConflicts.push({deletion:suppressedDel,
+          imported:a, planned:na});
+        plan.localDeletionConflicts.push({deletion:suppressedDel,
+          label:"cuenta «"+a.name+"»"+
+            (a.kind==="efectivo"?" (Efectivo)":" (banco)")+
+            " — borrada en esta copia"});
+      }
     }
   });
+  /* Cambios de tipo imposibles: se evalúan sobre el resultado final
+     (todas las cuentas locales con su tipo importado si hay diff,
+     más las cuentas nuevas), no cuenta por cuenta a mitad de camino. */
+  plan.accountDiffs.forEach(function(u){
+    var localKind=u.local.kind==="efectivo"?"efectivo":"banco";
+    var importedKind=u.imported.kind==="efectivo"?"efectivo":"banco";
+    if(localKind===importedKind || u.kindDiffIndex<0) return;
+    var cashCount=0, bankTotal=0, activeBankTotal=0;
+    state.accounts.forEach(function(x){
+      var diff=plan.accountDiffs.filter(function(d){ return d.local.id===x.id; })[0];
+      var k=diff?(diff.imported.kind==="efectivo"?"efectivo":"banco")
+               :(x.kind==="efectivo"?"efectivo":"banco");
+      var arch=diff?!!diff.imported.archived:!!x.archived;
+      if(k==="efectivo") cashCount++;
+      else{ bankTotal++; if(!arch) activeBankTotal++; }
+    });
+    plan.newAccounts.forEach(function(x){
+      if(x.kind==="efectivo") cashCount++;
+      else{ bankTotal++; if(!x.archived) activeBankTotal++; }
+    });
+    var blocked=null;
+    if(importedKind==="efectivo" && cashCount>1)
+      blocked="ya hay una cuenta Efectivo y no puede haber dos";
+    else if(bankTotal<1)
+      blocked="quedaría sin ningún banco";
+    else if(activeBankTotal<1)
+      blocked="quedaría sin ningún banco activo";
+    else if(importedKind==="banco" && bankTotal>MAX_BANKS)
+      blocked="superaría el máximo de "+MAX_BANKS+" bancos";
+    if(blocked){
+      u.kindBlocked=blocked;
+      u.diffs[u.kindDiffIndex]+=" (⚠ este cambio de tipo no se puede aplicar: "+
+        blocked+"; se conserva el tipo actual y no se pierde saldo ni historial)";
+    }
+  });
+  plan.resultingBankCount=bankCount()+
+    plan.newAccounts.filter(function(a){ return a.kind!=="efectivo"; }).length;
   /* Orden de cuentas: se compara el orden relativo de las cuentas que
      están en ambos lados. Si difiere, es un conflicto más; al elegir
      lo importado, las cuentas del archivo quedan en su orden y las que
-     solo existen acá quedan al final, en su orden actual. */
-  plan.accountOrder=clean.accounts.map(function(a){ return plan.acctMap[a.id]; });
+     solo existen acá quedan al final, en su orden actual. El orden
+     nunca repite una cuenta. */
+  var seenOrder={};
+  plan.accountOrder=clean.accounts.map(function(a){ return plan.acctMap[a.id]; })
+    .filter(function(id){
+      if(!id || seenOrder[id]) return false;
+      seenOrder[id]=1; return true;
+    });
   var localMatchedOrder=state.accounts.filter(function(a){
     return matchedLocalIds.indexOf(a.id)>-1;
   }).map(function(a){ return a.id; });
+  var seenImportedOrder={};
   var importedMatchedOrder=clean.accounts.filter(function(a){
     return matchedLocalIds.indexOf(plan.acctMap[a.id])>-1;
-  }).map(function(a){ return plan.acctMap[a.id]; });
+  }).map(function(a){ return plan.acctMap[a.id]; })
+    .filter(function(id){
+      if(seenImportedOrder[id]) return false;
+      seenImportedOrder[id]=1; return true;
+    });
   plan.orderChanged=JSON.stringify(localMatchedOrder)!==JSON.stringify(importedMatchedOrder);
   if(plan.orderChanged){
     importedMatchedOrder.forEach(function(localId, idx){
@@ -4128,7 +4459,8 @@ function buildMergePlan(clean){
         " en el archivo (las cuentas que solo están acá quedan al final)";
       if(entry) entry.diffs.push(txt);
       else if(local&&imported)
-        plan.accountDiffs.push({local:local, imported:imported, diffs:[txt], kindBlocked:null});
+        plan.accountDiffs.push({local:local, imported:imported, diffs:[txt],
+          kindBlocked:null, kindDiffIndex:-1});
     });
   }
   function remap(rec){
@@ -4204,9 +4536,24 @@ function buildMergePlan(clean){
     }
     if(d.kind==="budget") return Object.keys(state.budgets).some(function(c){
       return normalizeName(c)===normalizeName(d.category); });
+    if(d.kind==="account")
+      return state.accounts.some(function(a){
+        return accountDeletionMatches(d,a); });
     return false;
   }
+  var accountDeletionSeen={};
   plan.importedDeletions.forEach(function(d){
+    if(d.kind==="account"){
+      var localAcct=state.accounts.filter(function(a){
+        return accountDeletionMatches(d,a);
+      })[0];
+      if(localAcct && !accountDeletionSeen[localAcct.id]){
+        accountDeletionSeen[localAcct.id]=1;
+        plan.accountDeletionConflicts.push({deletion:d, local:localAcct});
+        plan.deletionConflicts.push(d);
+      }
+      return;
+    }
     if(localTargetExists(d)) plan.deletionConflicts.push(d);
   });
   var localDeletions=Array.isArray(state.deletions)?state.deletions:[];
@@ -4249,6 +4596,85 @@ function buildMergePlan(clean){
       }
     }
   });
+  /* Pagos borrados en el archivo (v15): vista previa de reversibilidad
+     para avisar antes de elegir. Si el vencimiento del archivo ya
+     viene revertido a la cuota pendiente, borrar el gasto es
+     consistente; si sigue avanzado como tras el pago, se revierte al
+     aplicar; si no es el pago más reciente o el vencimiento fue
+     editado, el gasto se conservará aunque se actualice con lo
+     importado, para no desincronizar fecha/cuota/estado. */
+  var deletedMovementIds={};
+  plan.deletionConflicts.forEach(function(d){
+    if(d.kind==="movement") deletedMovementIds[d.id]=1;
+  });
+  /* Simulación en orden descendente: borrar cuota 10 y después la 9
+     sí es reversible paso a paso, aunque la 9 sola no lo sería. */
+  var simulatedDues={}, processedDeletedIds={};
+  plan.deletionConflicts.filter(function(d){ return d.kind==="movement"; })
+    .map(function(d){
+      return {deletion:d, movement:state.movements.filter(function(m){
+        return m.id===d.id; })[0]};
+    })
+    .filter(function(x){ return x.movement && x.movement.dueId && x.movement.dueDate; })
+    .sort(function(a,b){
+      return a.movement.dueDate<b.movement.dueDate?1:
+        (a.movement.dueDate>b.movement.dueDate?-1:0);
+    })
+    .forEach(function(x){
+      var d=x.deletion, mov=x.movement;
+      var due=state.dues.filter(function(y){ return y.id===mov.dueId; })[0];
+      if(!due) return;
+      if(plan.deletionConflicts.some(function(y){
+        return y.kind==="due" && y.id===due.id; })) return;
+      if(!simulatedDues[due.id]){
+        var upd=plan.updatedDues.filter(function(u){
+          return u.local.id===due.id; })[0];
+        var src=upd?upd.imported:due;
+        simulatedDues[due.id]={id:due.id, name:due.name, date:src.date,
+          freq:src.freq, anchorDay:src.anchorDay, active:src.active,
+          finished:src.finished, lastPaidFor:src.lastPaidFor,
+          installmentCurrent:src.installmentCurrent,
+          installmentTotal:src.installmentTotal};
+      }
+      var effectiveDue=simulatedDues[due.id];
+      var laterAlive=state.movements.some(function(m){
+        return m.dueId===due.id && m.dueDate && m.dueDate>mov.dueDate &&
+          !processedDeletedIds[m.id];
+      });
+      var alreadyReverted=effectiveDue.date===mov.dueDate &&
+        effectiveDue.active && !effectiveDue.finished &&
+        effectiveDue.lastPaidFor!==mov.dueDate && !laterAlive &&
+        (!validInstallments(mov.installmentCurrent,mov.installmentTotal) ||
+         (Number(effectiveDue.installmentCurrent)===Number(mov.installmentCurrent) &&
+          Number(effectiveDue.installmentTotal)===Number(mov.installmentTotal)));
+      if(alreadyReverted){ processedDeletedIds[mov.id]=1; return; }
+      var step=freqMonths(effectiveDue.freq);
+      var expectedNext=step?addMonthsClamped(mov.dueDate,step,effectiveDue.anchorDay):null;
+      var consistent=effectiveDue.lastPaidFor===mov.dueDate && (
+        (effectiveDue.date===mov.dueDate && !effectiveDue.active) ||
+        (!!expectedNext && effectiveDue.date===expectedNext && effectiveDue.active));
+      if(laterAlive || !consistent){
+        plan.paymentDeletionIssues.push({deletion:d, movement:mov, due:due,
+          reason:laterAlive
+            ? "no es el pago más reciente de «"+due.name+"»"
+            : "el vencimiento «"+due.name+"» fue editado después de este pago"});
+        return;
+      }
+      /* Reversión simulada para evaluar el próximo pago borrado. */
+      var previous=state.movements.filter(function(m){
+        return m.dueId===due.id && m.dueDate && m.dueDate<mov.dueDate &&
+          m.id!==mov.id && !processedDeletedIds[m.id];
+      }).sort(function(a,b){ return a.dueDate<b.dueDate?-1:1; }).pop();
+      effectiveDue.date=mov.dueDate;
+      effectiveDue.active=true;
+      effectiveDue.finished=false;
+      if(validInstallments(mov.installmentCurrent,mov.installmentTotal)){
+        effectiveDue.installmentCurrent=Number(mov.installmentCurrent);
+        effectiveDue.installmentTotal=Number(mov.installmentTotal);
+      }
+      effectiveDue.lastPaidFor=previous?previous.dueDate:null;
+      processedDeletedIds[mov.id]=1;
+    });
   return plan;
 }
 function applyCategoryDeletion(d){
@@ -4295,20 +4721,69 @@ function applyCategoryDeletion(d){
 }
 function applyMergePlan(plan, mode){
   var importedMode=mode==="imported";
-  var newMovements=importedMode?plan.newMovements
+  var newMovements=importedMode?plan.newMovements.slice()
     :plan.newMovements.filter(function(m){return !plan.suppressedMovementIds[m.id];});
-  var newDues=importedMode?plan.newDues
+  var newDues=importedMode?plan.newDues.slice()
     :plan.newDues.filter(function(d){return !plan.suppressedDueIds[d.id];});
-  var newTemplates=importedMode?plan.newTemplates
+  var newTemplates=importedMode?plan.newTemplates.slice()
     :plan.newTemplates.filter(function(t){return !plan.suppressedTemplateIds[t.id];});
-  var summary={addedM:newMovements.length, addedD:newDues.length,
+  /* Cuentas borradas acá que el archivo trae (v15): si se conserva lo
+     actual no se agregan (no resucitan); los registros nuevos que las
+     referenciaban pasan a una cuenta activa local para no perder
+     historial ni dejar referencias a una cuenta inexistente. Si se
+     actualiza con lo importado, se restauran explícitamente. */
+  var suppressedPlannedIds={};
+  (plan.localAccountDeletionConflicts||[]).forEach(function(x){
+    suppressedPlannedIds[x.planned.id]=x;
+  });
+  var accountsToAdd=plan.newAccounts.filter(function(a){
+    return importedMode || !suppressedPlannedIds[a.id];
+  });
+  var summary={addedM:0, addedD:newDues.length,
     addedT:newTemplates.length, updatedM:0, updatedD:0, updatedT:0,
-    accountsAdded:plan.newAccounts.length, accountsUpdated:0,
+    accountsAdded:accountsToAdd.length, accountsUpdated:0,
     budgetsAdded:0, budgetsUpdated:0, categoriesAdded:0,
     deletedM:0, deletedD:0, deletedT:0, deletedCategories:0, deletedBudgets:0,
+    deletedAccounts:0, accountDeletionSkipped:[],
+    paymentReverts:0, paymentAdvances:0, paymentDeletionSkipped:[],
+    dueUpdatesSkipped:[], accountNotes:(plan.accountCollisionNotes||[]).slice(),
     suppressed:0, restored:0, kindSkipped:[],
-    skipped:plan.skipped.length, conflictsKept:0};
-  plan.newAccounts.forEach(function(a){
+    skipped:plan.skipped.length, skippedNotes:(plan.skipped||[]).slice(),
+    conflictsKept:0};
+  if(!importedMode && Object.keys(suppressedPlannedIds).length){
+    var fallbackId=defaultAccountId();
+    var fallback=accountById(fallbackId);
+    function remapSuppressedAccount(rec){
+      if(suppressedPlannedIds[rec.accountId]){
+        rec.accountId=fallbackId;
+        rec.account=fallback?fallback.name:rec.account;
+      }
+      if(rec.toAccountId && suppressedPlannedIds[rec.toAccountId]){
+        rec.toAccountId=fallbackId;
+        rec.toAccount=fallback?fallback.name:rec.toAccount;
+      }
+    }
+    newMovements.forEach(remapSuppressedAccount);
+    newDues.forEach(remapSuppressedAccount);
+    newTemplates.forEach(remapSuppressedAccount);
+    var beforeSelf=newMovements.length;
+    newMovements=newMovements.filter(function(m){
+      return !(m.type==="transferencia" && m.accountId===m.toAccountId);
+    });
+    if(newMovements.length<beforeSelf){
+      summary.skipped+=beforeSelf-newMovements.length;
+      summary.skippedNotes.push((beforeSelf-newMovements.length)+
+        " transferencia(s) que quedaban dentro de la misma cuenta al no restaurar la cuenta borrada en esta copia");
+    }
+    summary.accountNotes.push("cuenta(s) borrada(s) en esta copia no restaurada(s): "+
+      Object.keys(suppressedPlannedIds).map(function(id){
+        return "«"+suppressedPlannedIds[id].imported.name+"»";
+      }).join(", ")+
+      "; sus registros nuevos pasaron a «"+(fallback?fallback.name:"la cuenta activa")+
+      "» para no perder historial");
+  }
+  summary.addedM=newMovements.length;
+  accountsToAdd.forEach(function(a){
     state.accounts.push({id:a.id, name:a.name, kind:a.kind||"banco",
       archived:!!a.archived, initialBalance:a.initialBalance});
   });
@@ -4330,10 +4805,13 @@ function applyMergePlan(plan, mode){
     newDues.forEach(function(d){ remapSuppressedCat("gasto",d); });
     newTemplates.forEach(function(t){ remapSuppressedCat(t.type,t); });
     summary.suppressed+=
-      (plan.newMovements.length-newMovements.length)+
+      (plan.newMovements.length-
+        plan.newMovements.filter(function(m){
+          return !plan.suppressedMovementIds[m.id]; }).length)+
       (plan.newDues.length-newDues.length)+
       (plan.newTemplates.length-newTemplates.length)+
-      plan.suppressedCategories.length+plan.suppressedBudgets.length;
+      plan.suppressedCategories.length+plan.suppressedBudgets.length+
+      (plan.localAccountDeletionConflicts||[]).length;
   }else{
     summary.restored=plan.localDeletionConflicts.length;
   }
@@ -4357,6 +4835,8 @@ function applyMergePlan(plan, mode){
   var conflictCount=plan.updatedMovements.length+plan.updatedDues.length+
     plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length+
     plan.deletionConflicts.length+plan.localDeletionConflicts.length;
+  var extraOverridden={}; /* borrados no aplicados por seguridad */
+  var dueSnapshots={};
   if(importedMode){
     plan.updatedMovements.forEach(function(u){
       MOV_FIELDS.forEach(function(f){ u.local[f]=u.imported[f]; });
@@ -4365,6 +4845,10 @@ function applyMergePlan(plan, mode){
       summary.updatedM++;
     });
     plan.updatedDues.forEach(function(u){
+      var snap={};
+      DUE_FIELDS.forEach(function(f){ snap[f]=u.local[f]; });
+      snap.googleStatus=u.local.googleStatus;
+      dueSnapshots[u.local.id]=snap;
       DUE_FIELDS.forEach(function(f){ u.local[f]=u.imported[f]; });
       u.local.account=accountName(u.local.accountId);
       if(u.local.active) u.local.googleStatus="pendiente";
@@ -4375,38 +4859,49 @@ function applyMergePlan(plan, mode){
       u.local.account=accountName(u.local.accountId);
       summary.updatedT++;
     });
+    var kindChanges=[];
     plan.accountDiffs.forEach(function(u){
-      /* No crear nombres duplicados con otra cuenta local. */
+      /* No crear nombres duplicados con otra cuenta. */
       var nameClash=state.accounts.some(function(a){
         return a.id!==u.local.id &&
           normalizeName(a.name)===normalizeName(u.imported.name);
       });
       if(!nameClash) u.local.name=u.imported.name;
+      else if(u.local.name!==u.imported.name)
+        summary.accountNotes.push("la cuenta «"+u.local.name+
+          "» conserva su nombre: «"+u.imported.name+
+          "» ya lo usa otra cuenta y no puede haber dos iguales");
       u.local.archived=!!u.imported.archived;
       u.local.initialBalance=u.imported.initialBalance;
       var importedKind=u.imported.kind==="efectivo"?"efectivo":"banco";
-      if((u.local.kind==="efectivo"?"efectivo":"banco")!==importedKind){
-        if(u.kindBlocked){
-          summary.kindSkipped.push("«"+u.local.name+"»: "+u.kindBlocked);
-        }else{
-          u.local.kind=importedKind;
-        }
-      }
-      state.movements.forEach(function(m){
-        if(m.accountId===u.local.id) m.account=u.local.name;
-        if(m.toAccountId===u.local.id) m.toAccount=u.local.name;
-      });
-      state.dues.forEach(function(d){
-        if(d.accountId===u.local.id) d.account=u.local.name;
-      });
-      state.templates.forEach(function(t){
-        if(t.accountId===u.local.id) t.account=u.local.name;
-      });
+      if((u.local.kind==="efectivo"?"efectivo":"banco")!==importedKind)
+        kindChanges.push({u:u, importedKind:importedKind});
       summary.accountsUpdated++;
     });
+    /* Tipos en dos fases: primero Efectivo→banco y recién después
+       banco→Efectivo, para no tener dos Efectivo a mitad de camino
+       cuando dos cuentas intercambian tipo. */
+    kindChanges.filter(function(kc){ return kc.importedKind==="banco"; })
+      .concat(kindChanges.filter(function(kc){ return kc.importedKind==="efectivo"; }))
+      .forEach(function(kc){
+        if(kc.u.kindBlocked){
+          summary.kindSkipped.push("«"+kc.u.local.name+"»: "+kc.u.kindBlocked);
+          return;
+        }
+        if(kc.importedKind==="efectivo" && state.accounts.some(function(a){
+            return a.id!==kc.u.local.id && a.kind==="efectivo"; })){
+          summary.kindSkipped.push("«"+kc.u.local.name+
+            "»: ya hay una cuenta Efectivo y no puede haber dos");
+          return;
+        }
+        kc.u.local.kind=kc.importedKind;
+      });
     if(plan.orderChanged){
-      var ordered=plan.accountOrder.map(function(id){ return accountById(id); })
-        .filter(function(a){ return !!a; });
+      var seenOrdered={}, ordered=[];
+      plan.accountOrder.forEach(function(id){
+        var a=accountById(id);
+        if(a && !seenOrdered[id]){ seenOrdered[id]=1; ordered.push(a); }
+      });
       var rest=state.accounts.filter(function(a){ return ordered.indexOf(a)===-1; });
       state.accounts=ordered.concat(rest);
     }
@@ -4414,13 +4909,64 @@ function applyMergePlan(plan, mode){
       state.budgets[b.category]=b.imported;
       summary.budgetsUpdated++;
     });
-    /* Borrados del archivo: se aplican recién con esta elección. */
+    /* Borrados del archivo: se aplican recién con esta elección.
+       Primero los movimientos (pagos más recientes primero, para
+       poder revertir cuota por cuota), después el resto y al final
+       las cuentas, reasignando todo lo que quede. */
+    var dueDeletionIds={};
     plan.deletionConflicts.forEach(function(d){
-      if(d.kind==="movement"){
-        var beforeM=state.movements.length;
-        state.movements=state.movements.filter(function(m){return m.id!==d.id;});
-        if(state.movements.length<beforeM) summary.deletedM++;
-      }else if(d.kind==="due"){
+      if(d.kind==="due") dueDeletionIds[d.id]=1;
+    });
+    var movementDeletions=plan.deletionConflicts.filter(function(d){
+      return d.kind==="movement";
+    }).sort(function(a,b){
+      var ma=state.movements.filter(function(m){ return m.id===a.id; })[0];
+      var mb=state.movements.filter(function(m){ return m.id===b.id; })[0];
+      var da=ma&&ma.dueDate?ma.dueDate:"";
+      var db=mb&&mb.dueDate?mb.dueDate:"";
+      return da<db?1:(da>db?-1:0);
+    });
+    movementDeletions.forEach(function(d){
+      var mov=state.movements.filter(function(m){ return m.id===d.id; })[0];
+      if(!mov) return;
+      var due=(mov.dueId && !dueDeletionIds[mov.dueId])
+        ? state.dues.filter(function(x){ return x.id===mov.dueId; })[0] : null;
+      if(due && mov.dueDate){
+        var revertPlan=duePaymentRevertPlan(mov);
+        if(revertPlan.ok){
+          applyDuePaymentRevert(mov, due);
+          state.movements=state.movements.filter(function(m){ return m.id!==d.id; });
+          summary.deletedM++; summary.paymentReverts++;
+          return;
+        }
+        if(dueAlreadyRevertedForPayment(mov, due)){
+          state.movements=state.movements.filter(function(m){ return m.id!==d.id; });
+          summary.deletedM++;
+          return;
+        }
+        /* No reversible: se conserva el gasto y, si el vencimiento
+           se había actualizado en esta misma fusión, se vuelve atrás
+           esa actualización para no desincronizar fecha/cuota/estado. */
+        summary.paymentDeletionSkipped.push("pago «"+(mov.desc||mov.category)+
+          "» de "+eur(mov.amount)+" del "+fmtDate(mov.date)+
+          " ("+(revertPlan.reason||"no reversible")+")");
+        extraOverridden[deletionKey(d)]=1;
+        if(dueSnapshots[due.id]){
+          var snap=dueSnapshots[due.id];
+          DUE_FIELDS.forEach(function(f){ due[f]=snap[f]; });
+          due.googleStatus=snap.googleStatus;
+          due.account=accountName(due.accountId);
+          summary.dueUpdatesSkipped.push("«"+due.name+"»");
+          if(summary.updatedD>0) summary.updatedD--;
+          delete dueSnapshots[due.id];
+        }
+        return;
+      }
+      state.movements=state.movements.filter(function(m){ return m.id!==d.id; });
+      summary.deletedM++;
+    });
+    plan.deletionConflicts.forEach(function(d){
+      if(d.kind==="due"){
         var beforeD=state.dues.length;
         state.dues=state.dues.filter(function(x){return x.id!==d.id;});
         if(state.dues.length<beforeD) summary.deletedD++;
@@ -4436,13 +4982,77 @@ function applyMergePlan(plan, mode){
         if(key){ delete state.budgets[key]; summary.deletedBudgets++; }
       }
     });
+    /* Cuentas borradas en el archivo: solo con esta elección y solo
+       si se puede reasignar todo sin perder saldo/historial ni dejar
+       sin banco activo. Si no es seguro, se conserva y se explica. */
+    (plan.accountDeletionConflicts||[]).forEach(function(x){
+      var acct=accountById(x.local.id);
+      if(!acct) return;
+      var result=deleteLocalAccountSafely(acct);
+      if(result.ok){
+        summary.deletedAccounts++;
+        summary.accountNotes.push("cuenta «"+acct.name+
+          "» eliminada por el borrado del archivo: todo pasó a «"+
+          result.dest.name+"» y el saldo total se conservó"+
+          (result.internalRemoved
+            ? (" (se quitaron "+result.internalRemoved+
+               " transferencia(s) interna(s) entre ambas)") : ""));
+      }else{
+        summary.accountDeletionSkipped.push("«"+acct.name+"»: "+result.reason);
+        extraOverridden[deletionKey(x.deletion)]=1;
+      }
+    });
   }else{
     summary.conflictsKept=conflictCount;
   }
+  /* Pago nuevo/restaurado cuyo vencimiento quedó en la ocurrencia
+     pendiente (p. ej. se restauró el pago borrado acá y el archivo
+     no traía el vencimiento avanzado): se avanza el vencimiento como
+     al marcar pagado, para no romper el vínculo pago↔cuota. */
+  var addedMovementIds={};
+  newMovements.forEach(function(m){ addedMovementIds[m.id]=1; });
+  newMovements.slice().sort(function(a,b){
+    var da=a.dueDate||"", db=b.dueDate||"";
+    return da<db?-1:(da>db?1:0);
+  }).forEach(function(mov){
+    if(!mov.dueId || !mov.dueDate) return;
+    if(!state.movements.some(function(m){ return m.id===mov.id; })) return;
+    var due=state.dues.filter(function(x){ return x.id===mov.dueId; })[0];
+    if(!due) return;
+    /* Como dueAlreadyRevertedForPayment, pero un pago posterior que
+       también viene nuevo/restaurado en esta fusión no bloquea
+       avanzar esta cuota: se avanzan en orden. */
+    var laterPreExisting=state.movements.some(function(m){
+      return m.dueId===due.id && m.dueDate && m.dueDate>mov.dueDate &&
+        !addedMovementIds[m.id];
+    });
+    var revertedForThis=due.date===mov.dueDate && due.active && !due.finished &&
+      due.lastPaidFor!==mov.dueDate && !laterPreExisting &&
+      (!validInstallments(mov.installmentCurrent,mov.installmentTotal) ||
+       (Number(due.installmentCurrent)===Number(mov.installmentCurrent) &&
+        Number(due.installmentTotal)===Number(mov.installmentTotal)));
+    if(!revertedForThis) return;
+    var info=installmentInfo(due);
+    due.lastPaidFor=mov.dueDate;
+    if(info && info.isLast){
+      due.active=false; due.finished=true;
+    }else if(due.freq==="unica" && !info){
+      due.active=false;
+    }else{
+      var step=freqMonths(due.freq)||1;
+      due.date=addMonthsClamped(due.date,step,due.anchorDay);
+      if(info) due.installmentCurrent=info.current+1;
+      due.googleStatus="pendiente";
+    }
+    summary.paymentAdvances++;
+  });
+  ensureAccountInvariants();
   /* Tombstones resultantes: unión de ambos lados, salvo los que la
      elección de Juan dejó sin efecto (conservar lo actual frente a un
-     borrado del archivo, o restaurar lo borrado acá). Así el próximo
-     backup sigue propagando los borrados vigentes. */
+     borrado del archivo, o restaurar lo borrado acá) y los que no se
+     pudieron aplicar por seguridad. Así el próximo backup sigue
+     propagando los borrados vigentes y ninguno queda aplicado en
+     silencio. Un tombstone cuyo registro sigue vivo no se conserva. */
   var overridden={};
   if(importedMode){
     plan.localDeletionConflicts.forEach(function(x){
@@ -4450,6 +5060,7 @@ function applyMergePlan(plan, mode){
   }else{
     plan.deletionConflicts.forEach(function(d){ overridden[deletionKey(d)]=1; });
   }
+  Object.keys(extraOverridden).forEach(function(k){ overridden[k]=1; });
   var mergedDeletions={}, mergedList=[];
   (Array.isArray(state.deletions)?state.deletions:[])
     .concat(plan.importedDeletions||[])
@@ -4465,7 +5076,24 @@ function applyMergePlan(plan, mode){
       mergedDeletions[key]=mergedList.length+1;
       mergedList.push(d);
     });
-  state.deletions=mergedList.slice(-5000);
+  state.deletions=mergedList.filter(function(d){
+    if(d.kind==="movement")
+      return !state.movements.some(function(m){ return m.id===d.id; });
+    if(d.kind==="due")
+      return !state.dues.some(function(x){ return x.id===d.id; });
+    if(d.kind==="template")
+      return !state.templates.some(function(x){ return x.id===d.id; });
+    if(d.kind==="category")
+      return !state.categories[d.type].some(function(c){
+        return normalizeName(c)===normalizeName(d.name); });
+    if(d.kind==="budget")
+      return !Object.keys(state.budgets).some(function(c){
+        return normalizeName(c)===normalizeName(d.category); });
+    if(d.kind==="account")
+      return !state.accounts.some(function(a){
+        return accountDeletionMatches(d,a); });
+    return true;
+  }).slice(-5000);
   /* El resultado de fusionar no coincide con ningún archivo: el
      último backup deja de valer hasta exportar uno nuevo. */
   state.lastBackup=null;
@@ -4497,9 +5125,10 @@ function handleImportFile(file){
       " y <b>"+
       bankTotal+"/"+MAX_BANKS+" bancos</b>"+
       (clean.accounts.some(function(a){return a.kind==="efectivo";})?" + Efectivo":"")+
-      " ("+clean.accounts.filter(function(a){return a.archived;}).length+" cuenta(s) archivada(s))"+
+      " ("+clean.accounts.filter(function(a){return a.archived;}).length+" cuenta(s) archivada(s)). "+
+      "Archivo "+esc(exportedAtLabel(parsed.exportedAt))+"."+
       (bankTotal>MAX_BANKS
-        ? ". Supera el máximo de "+MAX_BANKS+" bancos: se importan todos sin perder datos, pero no vas a poder agregar bancos nuevos hasta bajar de "+MAX_BANKS+" eliminando."
+        ? " Supera el máximo de "+MAX_BANKS+" bancos: se importan todos sin perder datos, pero no vas a poder agregar bancos nuevos hasta bajar de "+MAX_BANKS+" eliminando."
         : "")+
       (reportLines.length?("<br><br>"+reportLines.map(esc).join("<br>")):"")+
       "<br><br>¿Cómo lo importamos?</div>"+
@@ -4540,14 +5169,35 @@ function handleImportFile(file){
           plan.updatedTemplates.length+plan.accountDiffs.length+plan.budgetConflicts.length+
           plan.deletionConflicts.length+plan.localDeletionConflicts.length;
         var detail=[];
+        detail.push("Archivo <b>"+esc(exportedAtLabel(
+          pendingImportMeta&&pendingImportMeta.exportedAt))+"</b>.");
         detail.push("Nuevos: <b>"+plan.newMovements.length+" movimiento(s)</b>, <b>"+
           plan.newDues.length+" vencimiento(s)</b>, <b>"+plan.newTemplates.length+
-          " frecuente(s)</b>, <b>"+plan.newAccounts.length+" cuenta(s)</b>, <b>"+
+          " frecuente(s)</b>, <b>"+plan.newAccounts.length+" cuenta(s)</b>"+
+          ((plan.localAccountDeletionConflicts||[]).length
+            ? " ("+plan.localAccountDeletionConflicts.length+
+              " borrada(s) en esta copia: solo vuelve(n) si actualizás con lo importado)"
+            : "")+
+          ", <b>"+
           (plan.categoryAdds.gasto.length+plan.categoryAdds.ingreso.length)+
           " categoría(s)</b> y <b>"+Object.keys(plan.budgetAdds).length+" presupuesto(s)</b>.");
+        if((plan.accountCollisionNotes||[]).length)
+          detail.push("🏦 Cuentas que colisionaban y entran sin duplicar ninguna local:<br>"+
+            plan.accountCollisionNotes.map(function(n){
+              return "• "+esc(n); }).join("<br>"));
+        if(plan.resultingBankCount>MAX_BANKS)
+          detail.push("⚠ Tras fusionar quedarían <b>"+plan.resultingBankCount+
+            " bancos</b>, más que el máximo de "+MAX_BANKS+
+            ": se conservan todos sin perder datos, pero no vas a poder agregar bancos nuevos hasta bajar de "+
+            MAX_BANKS+" eliminando.");
         if(plan.skipped.length)
           detail.push("⚠ Se omiten "+plan.skipped.length+" registro(s): "+
             plan.skipped.map(esc).join("; ")+".");
+        if(conflicts)
+          detail.push("<b>La elección es global:</b> «conservar lo actual» o "+
+            "«actualizar con lo importado» se aplica a <b>todos</b> los conflictos "+
+            "listados abajo, no registro por registro. Revisá las fechas: un borrado "+
+            "viejo nunca se aplica en silencio, siempre está listado con su fecha.");
         if(conflicts){
           detail.push("<b>Conflictos ("+conflicts+"):</b> registros que ya existen con el mismo ID pero contenido distinto, cuentas con diferencias o presupuestos distintos. Nada se pisa sin que elijas:");
           var conflictLines=[];
@@ -4567,21 +5217,32 @@ function handleImportFile(file){
         }
         if(plan.deletionConflicts.length){
           detail.push("<b>Borrados en el archivo ("+plan.deletionConflicts.length+"):</b> "+
-            "esto se eliminó en la otra copia y acá sigue vivo. Si actualizás con lo importado, se elimina acá; "+
+            "esto se eliminó en la otra copia y acá sigue vivo. Si actualizás con lo importado, se elimina acá "+
+            "(una cuenta se elimina reasignando todo a otra cuenta activa, sin perder saldo ni historial; "+
+            "si no es seguro, se conserva y se te explica); "+
             "si conservás lo actual, queda y el borrado no se propaga:<br>"+
-            plan.deletionConflicts.slice(0,8).map(function(d){
-              return "• "+esc(deletionLabel(d)); }).join("<br>")+
-            (plan.deletionConflicts.length>8
-              ? "<br>• y "+(plan.deletionConflicts.length-8)+" borrado(s) más" : ""));
+            plan.deletionConflicts.map(function(d){
+              return "• "+esc(deletionLabel(d))+
+                " ("+esc(deletionDateLabel(d))+")"; }).join("<br>"));
+        }
+        if((plan.paymentDeletionIssues||[]).length){
+          detail.push("⚠ <b>Pagos borrados que no se pueden revertir ("+
+            plan.paymentDeletionIssues.length+"):</b> aunque actualices con lo importado, "+
+            "estos gastos se conservarán para no desincronizar la fecha, la cuota y el estado del vencimiento:<br>"+
+            plan.paymentDeletionIssues.map(function(x){
+              return "• pago «"+esc(x.movement.desc||x.movement.category)+"» de "+
+                eur(x.movement.amount)+" del "+fmtDate(x.movement.date)+
+                " ("+esc(deletionDateLabel(x.deletion))+"): "+esc(x.reason);
+            }).join("<br>"));
         }
         if(plan.localDeletionConflicts.length){
           detail.push("<b>Borrados en esta copia ("+plan.localDeletionConflicts.length+"):</b> "+
-            "esto se eliminó acá pero el archivo lo trae vivo. Si conservás lo actual, no vuelve; "+
+            "esto se eliminó acá pero el archivo lo trae vivo. Si conservás lo actual, no vuelve "+
+            "(una cuenta borrada acá no resucita; sus registros nuevos pasan a una cuenta activa local); "+
             "si actualizás con lo importado, se restaura:<br>"+
-            plan.localDeletionConflicts.slice(0,8).map(function(x){
-              return "• "+esc(x.label); }).join("<br>")+
-            (plan.localDeletionConflicts.length>8
-              ? "<br>• y "+(plan.localDeletionConflicts.length-8)+" más" : ""));
+            plan.localDeletionConflicts.map(function(x){
+              return "• "+esc(x.label)+
+                " ("+esc(deletionDateLabel(x.deletion))+")"; }).join("<br>"));
         }
         if(!plan.importedDeletions.length)
           detail.push("El archivo no trae borrados registrados (backup anterior a la Versión 14 o sin eliminaciones): "+
@@ -4617,10 +5278,29 @@ function handleImportFile(file){
               summary.budgetsUpdated+" presupuesto(s)</b>.<br>"+
               "Borrados propagados desde el archivo: <b>"+
               (summary.deletedM+summary.deletedD+summary.deletedT+
-               summary.deletedCategories+summary.deletedBudgets)+"</b> ("+
+               summary.deletedCategories+summary.deletedBudgets+
+               (summary.deletedAccounts||0))+"</b> ("+
               summary.deletedM+" movimiento(s), "+summary.deletedD+" vencimiento(s), "+
               summary.deletedT+" frecuente(s), "+summary.deletedCategories+
-              " categoría(s), "+summary.deletedBudgets+" presupuesto(s)).<br>"+
+              " categoría(s), "+summary.deletedBudgets+" presupuesto(s), "+
+              (summary.deletedAccounts||0)+" cuenta(s)).<br>"+
+              (summary.paymentReverts
+                ? "Pagos borrados con vencimiento revertido a su cuota pendiente: <b>"+
+                  summary.paymentReverts+"</b>.<br>" : "")+
+              (summary.paymentAdvances
+                ? "Vencimientos avanzados por pagos nuevos/restaurados: <b>"+
+                  summary.paymentAdvances+"</b>.<br>" : "")+
+              ((summary.paymentDeletionSkipped||[]).length
+                ? "⚠ Pagos borrados en el archivo que se conservaron para no desincronizar el vencimiento: "+
+                  summary.paymentDeletionSkipped.map(esc).join("; ")+".<br>" : "")+
+              ((summary.dueUpdatesSkipped||[]).length
+                ? "⚠ Actualizaciones de vencimiento revertidas por lo anterior: "+
+                  summary.dueUpdatesSkipped.map(esc).join(", ")+".<br>" : "")+
+              ((summary.accountDeletionSkipped||[]).length
+                ? "⚠ Cuentas borradas en el archivo que se conservaron porque eliminarlas no era seguro: "+
+                  summary.accountDeletionSkipped.map(esc).join("; ")+".<br>" : "")+
+              ((summary.accountNotes||[]).length
+                ? "🏦 Cuentas: "+summary.accountNotes.map(esc).join("; ")+".<br>" : "")+
               (summary.suppressed
                 ? "No resucitaron por estar borrados en esta copia: <b>"+summary.suppressed+"</b>.<br>" : "")+
               (summary.restored
@@ -4628,7 +5308,9 @@ function handleImportFile(file){
               (summary.kindSkipped.length
                 ? "⚠ Cambios de tipo de cuenta no aplicados: "+summary.kindSkipped.map(esc).join("; ")+".<br>" : "")+
               "Conflictos conservados como estaban: <b>"+summary.conflictsKept+"</b>. "+
-              "Omitidos: <b>"+summary.skipped+"</b>.<br>"+
+              "Omitidos: <b>"+summary.skipped+"</b>"+
+              ((summary.skippedNotes||[]).length
+                ? " ("+summary.skippedNotes.map(esc).join("; ")+")" : "")+".<br>"+
               "Quedan <b>"+bankCount()+"/"+MAX_BANKS+" bancos</b>"+
               (cashAccount()?" + Efectivo":"")+
               (bankCount()>MAX_BANKS
@@ -5089,6 +5771,14 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   deriveAnchorDay:deriveAnchorDay,
   recordDeletion:recordDeletion, clearDeletion:clearDeletion,
   deletionKey:deletionKey, deletionLabel:deletionLabel,
+  collectPendingDueOccurrences:collectPendingDueOccurrences,
+  ensureAccountInvariants:ensureAccountInvariants,
+  deleteLocalAccountSafely:deleteLocalAccountSafely,
+  accountDeletionMatches:accountDeletionMatches,
+  recordAccountDeletion:recordAccountDeletion,
+  clearAccountDeletions:clearAccountDeletions,
+  deletionDateLabel:deletionDateLabel, exportedAtLabel:exportedAtLabel,
+  dueAlreadyRevertedForPayment:dueAlreadyRevertedForPayment,
   registerServiceWorker:registerServiceWorker,
   checkForAppUpdate:checkForAppUpdate,
   showAppUpdateNotice:showAppUpdateNotice,
