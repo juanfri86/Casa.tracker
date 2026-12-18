@@ -304,7 +304,7 @@
 <script>
 "use strict";
 /* ============================================================
-   Casa Tracker — control familiar de ingresos, gastos y
+   Casa Tracker — control unipersonal de ingresos, gastos y
    vencimientos. Moneda única: EUR. Datos en localStorage.
    ============================================================ */
 
@@ -323,7 +323,6 @@ function defaultAccounts(){
 function normalizeName(x){
   return String(x==null?"":x).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/\s+/g," ");
 }
-var PERSONAS = ["Juan","Luisina","Familia","Otro"];
 var FRECUENCIAS = [
   {id:"unica", label:"Única vez", meses:0},
   {id:"mensual", label:"Mensual", meses:1},
@@ -481,6 +480,9 @@ function sanitizeState(raw){
     st.accounts.push(created);
     return created;
   }
+  /* App unipersonal: si un backup viejo trae un campo de persona en
+     movimientos o vencimientos, se ignora al importar; importes,
+     cuentas y fechas se conservan igual. */
   if(Array.isArray(raw.movements)){
     st.movements = raw.movements.filter(function(m){
       return m && typeof m==="object" && (m.type==="gasto"||m.type==="ingreso"||m.type==="transferencia") &&
@@ -497,7 +499,6 @@ function sanitizeState(raw){
         desc:String(m.desc||""), category:String(m.category||(m.type==="transferencia"?"Transferencia":"Otros gastos")),
         accountId:acct.id, account:acct.name,
         toAccountId: toAcct?toAcct.id:null, toAccount: toAcct?toAcct.name:null,
-        who:String(m.who||"Familia"),
         note:String(m.note||""), fixed:!!m.fixed,
         dueId: m.dueId?String(m.dueId):null, dueDate: m.dueDate?String(m.dueDate):null,
         installmentCurrent: validInstallments(m.installmentCurrent,m.installmentTotal)?Number(m.installmentCurrent):null,
@@ -521,7 +522,7 @@ function sanitizeState(raw){
         fixedVar: d.fixedVar==="variable"?"variable":"fijo",
         date:d.date, freq: freqOk?d.freq:"mensual",
         warnDays: Math.max(0, Math.min(60, parseInt(d.warnDays,10)||0)),
-        accountId:acct.id, account:acct.name, who:String(d.who||"Familia"),
+        accountId:acct.id, account:acct.name,
         note:String(d.note||""), active: d.active!==false,
         anchorDay: Math.max(1, Math.min(31, parseInt(d.anchorDay,10)||parseDate(d.date).d)),
         googleStatus: (d.googleStatus==="pendiente"||d.googleStatus==="abierto")?d.googleStatus:null,
@@ -955,7 +956,7 @@ function movementRow(m, withActions){
   var sign = m.type==="ingreso" ? "+" : (isTr ? "⇄" : "−");
   var meta = isTr
     ? [fmtDate(m.date), accountLabel(m.accountId,m.account)+" → "+accountLabel(m.toAccountId,m.toAccount)].join(" · ")
-    : [fmtDate(m.date), m.category, accountLabel(m.accountId,m.account), m.who].join(" · ");
+    : [fmtDate(m.date), m.category, accountLabel(m.accountId,m.account)].join(" · ");
   if(m.type==="gasto") meta += " · " + (m.fixed?"Fijo":"Variable");
   if(m.note) meta += " · " + m.note;
   var actions = withActions ?
@@ -970,7 +971,7 @@ function dueRow(d, withActions){
   var st = d.active ? dueStatus(d)
     : (d.finished&&info ? {label:"Finalizado", cls:"green"} : {label:"Desactivado", cls:"grey"});
   var meta = [fmtDate(d.date), freqLabel(d.freq), d.category,
-    "🏦 "+accountLabel(d.accountId,d.account), d.who,
+    "🏦 "+accountLabel(d.accountId,d.account),
     d.fixedVar==="fijo"?"Importe fijo":"Importe variable"].join(" · ");
   if(info){
     if(d.finished){
@@ -1103,7 +1104,7 @@ function filteredMovements(){
     if(ui.filterType!=="todos" && m.type!==ui.filterType) return false;
     if(ui.filterCat!=="todas" && m.category!==ui.filterCat) return false;
     if(q){
-      var hay = normalizeSearch(m.desc+" "+m.category+" "+m.note+" "+accountName(m.accountId,m.account)+" "+accountName(m.toAccountId,m.toAccount)+" "+m.who);
+      var hay = normalizeSearch(m.desc+" "+m.category+" "+m.note+" "+accountName(m.accountId,m.account)+" "+accountName(m.toAccountId,m.toAccount));
       if(hay.indexOf(q)===-1) return false;
     }
     return true;
@@ -1370,7 +1371,7 @@ function movementForm(existing, presetType){
   var m=existing||{type:presetType||"gasto", amount:"", date:todayStr(), desc:"",
     category:"", accountId:defaultAccountId(),
     toAccountId: secondAccount?secondAccount.id:defaultAccountId(),
-    who:"Familia", note:"", fixed:false};
+    note:"", fixed:false};
   var type=m.type;
   var sheet=openSheet(
     "<h3>"+(isEdit?"Editar movimiento":"Nuevo movimiento")+"</h3>"+
@@ -1396,8 +1397,6 @@ function movementForm(existing, presetType){
     '<div class="field" id="f-to-wrap" style="display:none"><label for="f-to-account">Banco/cuenta hacia donde va *</label>'+
       '<select id="f-to-account">'+accountOptionsHtml(m.toAccountId||defaultAccountId())+"</select>"+
       '<div class="hint">La transferencia solo mueve saldo: no cuenta como ingreso ni gasto del mes.</div></div>'+
-    '<div class="field" id="f-who-wrap"><label for="f-who" id="f-who-label">Quién pagó</label>'+
-      '<select id="f-who">'+optionsHtml(PERSONAS,m.who)+"</select></div>"+
     '<div class="field" id="f-fixed-wrap"><label>Tipo de gasto</label>'+
       '<div class="seg"><button type="button" data-seg-fixed="variable">Variable</button>'+
       '<button type="button" data-seg-fixed="fijo">Fijo</button></div></div>'+
@@ -1421,13 +1420,11 @@ function movementForm(existing, presetType){
     sheet.querySelector("#f-fixed-wrap").style.display = type==="gasto"?"":"none";
     sheet.querySelector("#f-cat-wrap").style.display = isTr?"none":"";
     sheet.querySelector("#f-newcat-wrap").style.display = isTr?"none":"";
-    sheet.querySelector("#f-who-wrap").style.display = isTr?"none":"";
     sheet.querySelector("#f-to-wrap").style.display = isTr?"":"none";
     sheet.querySelector("#f-desc-label").textContent = isTr?"Descripción (opcional)":"Descripción *";
     sheet.querySelector("#f-account-label").textContent =
       type==="ingreso" ? "Banco donde ingresa *" :
       (isTr ? "Banco/cuenta desde donde sale *" : "Banco/cuenta de donde sale *");
-    sheet.querySelector("#f-who-label").textContent = type==="gasto"?"Quién pagó":"Quién cobró";
     updateAccountHint();
     if(isTr) return;
     var cats=state.categories[type];
@@ -1495,7 +1492,6 @@ function movementForm(existing, presetType){
       desc:desc||"Transferencia entre bancos", category:category,
       accountId:accountId, account:accountName(accountId),
       toAccountId:toAccountId, toAccount:toAccountId?accountName(toAccountId):null,
-      who:sheet.querySelector("#f-who").value,
       note:sheet.querySelector("#f-note").value.trim(),
       fixed:type==="gasto"?fixed:false};
     if(isEdit){
@@ -1513,7 +1509,7 @@ function movementForm(existing, presetType){
 function dueForm(existing){
   var isEdit=!!existing;
   var d=existing||{name:"", category:"Servicios", amount:"", fixedVar:"variable",
-    date:todayStr(), freq:"mensual", warnDays:3, accountId:defaultAccountId(), who:"Familia", note:"",
+    date:todayStr(), freq:"mensual", warnDays:3, accountId:defaultAccountId(), note:"",
     installmentCurrent:null, installmentTotal:null};
   var fixedVar=d.fixedVar;
   var sheet=openSheet(
@@ -1551,8 +1547,6 @@ function dueForm(existing){
     '<div class="field"><label for="d-account">Banco de donde se descuenta *</label>'+
       '<select id="d-account" required>'+accountOptionsHtml(d.accountId||defaultAccountId())+"</select>"+
       '<div class="hint" id="d-balance-hint"></div></div>'+
-    '<div class="field"><label for="d-who">Quién paga</label>'+
-      '<select id="d-who">'+optionsHtml(PERSONAS,d.who)+"</select></div>"+
     '<div class="field"><label for="d-note">Nota (opcional)</label>'+
       '<textarea id="d-note" placeholder="N° de cliente, débito automático, etc.">'+esc(d.note)+"</textarea></div>"+
     '<div class="form-error"></div>'+
@@ -1638,7 +1632,6 @@ function dueForm(existing){
       category:sheet.querySelector("#d-cat").value,
       accountId:sheet.querySelector("#d-account").value,
       account:accountName(sheet.querySelector("#d-account").value),
-      who:sheet.querySelector("#d-who").value,
       note:sheet.querySelector("#d-note").value.trim(),
       installmentCurrent:inst.current, installmentTotal:inst.total,
       anchorDay:parseDate(date).d};
@@ -1749,7 +1742,6 @@ function payDueForm(due){
       id:uid(), type:"gasto", amount:amount, date:date, desc:due.name,
       category:due.category, accountId:payAccountId, account:accountName(payAccountId),
       toAccountId:null, toAccount:null,
-      who:due.who,
       note: info ? (due.note ? due.note+" · "+info.label : info.label) : due.note,
       fixed:due.fixedVar==="fijo", dueId:due.id, dueDate:due.date,
       installmentCurrent: info?info.current:null,
@@ -2130,8 +2122,7 @@ function googleCalendarUrl(d){
       (d.fixedVar==="variable"?" (variable, puede cambiar)":" (fijo)"),
     "Banco/cuenta de donde se descuenta: "+accountName(d.accountId,d.account),
     "Categoría: "+d.category,
-    "Frecuencia: "+freqLabel(d.freq),
-    "Quién paga: "+d.who
+    "Frecuencia: "+freqLabel(d.freq)
   ];
   var gInfo=installmentInfo(d);
   if(gInfo){
@@ -2230,8 +2221,7 @@ function dueEventLines(d, dtstamp){
       (d.fixedVar==="variable"?" (variable, puede cambiar)":" (fijo)"),
     "Banco/cuenta de donde se descuenta: "+accountName(d.accountId,d.account),
     "Categoría: "+d.category,
-    "Frecuencia: "+freqLabel(d.freq),
-    "Quién paga: "+d.who
+    "Frecuencia: "+freqLabel(d.freq)
   ];
   var iInfo=installmentInfo(d);
   if(iInfo){
@@ -2322,7 +2312,7 @@ function csvCell(v){
   return s;
 }
 function movementsCSV(list){
-  var head=["Fecha","Tipo","Descripción","Categoría","Importe EUR","Cuenta","Quién","Fijo/Variable","Nota"];
+  var head=["Fecha","Tipo","Descripción","Categoría","Importe EUR","Cuenta","Fijo/Variable","Nota"];
   var lines=[head.join(";")];
   list.slice().sort(function(a,b){ return a.date<b.date?-1:1; }).forEach(function(m){
     lines.push([fmtDate(m.date),
@@ -2330,7 +2320,7 @@ function movementsCSV(list){
       m.amount.toFixed(2).replace(".",","),
       m.type==="transferencia"
         ? accountName(m.accountId,m.account)+" → "+accountName(m.toAccountId,m.toAccount)
-        : accountName(m.accountId,m.account), m.who,
+        : accountName(m.accountId,m.account),
       m.type==="gasto"?(m.fixed?"Fijo":"Variable"):"", m.note].map(csvCell).join(";"));
   });
   return "﻿"+lines.join("\r\n");
