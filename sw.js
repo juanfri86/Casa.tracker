@@ -1,4 +1,4 @@
-const CACHE = "casa-tracker-v4";
+const CACHE = "casa-tracker-v5";
 const ASSETS = [
   "./",
   "./index.html",

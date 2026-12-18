@@ -108,6 +108,7 @@
   .pay-btn{background:var(--green);color:#fff;border:none;border-radius:10px;padding:10px 14px;font-weight:bold;min-height:42px;flex:0 0 auto}
   .cal-btn{background:var(--teal-soft);color:var(--teal-dark);border:1.5px solid var(--teal);border-radius:10px;padding:9px 12px;font-weight:bold;min-height:42px;flex:0 0 auto;font-size:13px}
   @media (prefers-color-scheme: dark){.cal-btn{color:var(--teal)}}
+  .google-btn{background:var(--orange-soft);color:var(--orange-dark);border:1.5px solid var(--orange);border-radius:10px;padding:9px 12px;font-weight:bold;min-height:42px;flex:0 0 auto;font-size:13px}
   @media (max-width:719px){
     .due-row{flex-wrap:wrap}
     .due-row .grow{flex:1 1 100%}
@@ -214,9 +215,10 @@
   #toast-root{position:fixed;left:0;right:0;z-index:80;display:flex;justify-content:center;pointer-events:none;
     bottom:calc(84px + max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px)))}
   .toast{background:#17323a;color:#fff;border-radius:12px;padding:12px 16px;margin:0 14px;font-size:14px;
-    display:flex;gap:14px;align-items:center;box-shadow:0 6px 24px rgba(0,0,0,.3);pointer-events:auto;max-width:560px}
+    display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;box-shadow:0 6px 24px rgba(0,0,0,.3);pointer-events:auto;max-width:560px}
+  .toast span{flex:1 1 180px}
   .toast.err{background:#8f2b2b}
-  .toast button{background:none;border:none;color:#ffb35c;font-weight:bold;padding:6px 4px;min-height:36px}
+  .toast button{background:none;border:none;color:#ffb35c;font-weight:bold;padding:6px 4px;min-height:36px;text-align:left}
 
   /* ---------- Reporte / anual ---------- */
   .stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -363,6 +365,11 @@ function addMonthsClamped(dateStr, months, anchorDay){
   var d = Math.min(anchor, daysInMonth(y,m));
   return y+"-"+pad2(m)+"-"+pad2(d);
 }
+function addDays(dateStr, delta){
+  var p=parseDate(dateStr); if(!p) return dateStr;
+  var d=new Date(Date.UTC(p.y,p.m-1,p.d)+delta*86400000);
+  return d.getUTCFullYear()+"-"+pad2(d.getUTCMonth()+1)+"-"+pad2(d.getUTCDate());
+}
 function daysBetween(aStr, bStr){ /* b - a en días */
   var a=parseDate(aStr), b=parseDate(bStr);
   if(!a||!b) return 0;
@@ -479,6 +486,7 @@ function sanitizeState(raw){
         accountId:acct.id, account:acct.name, who:String(d.who||"Familia"),
         note:String(d.note||""), active: d.active!==false,
         anchorDay: Math.max(1, Math.min(31, parseInt(d.anchorDay,10)||parseDate(d.date).d)),
+        googleStatus: (d.googleStatus==="pendiente"||d.googleStatus==="abierto")?d.googleStatus:null,
         lastPaidFor: d.lastPaidFor?String(d.lastPaidFor):null
       };
     });
@@ -681,20 +689,23 @@ function balancesCardHtml(withMonth){
 
 /* ---------- Toast ---------- */
 var toastTimer=null;
-function toast(msg, isError, undoFn){
+function toast(msg, isError, actionFn, actionLabel, secondFn, secondLabel){
   var root=document.getElementById("toast-root");
   root.innerHTML="";
   var el=document.createElement("div");
   el.className="toast"+(isError?" err":"");
   var span=document.createElement("span"); span.textContent=msg; el.appendChild(span);
-  if(undoFn){
-    var b=document.createElement("button"); b.type="button"; b.textContent="Deshacer";
-    b.addEventListener("click",function(){ hideToast(); undoFn(); });
+  function addBtn(fn,label){
+    if(!fn) return;
+    var b=document.createElement("button"); b.type="button"; b.textContent=label||"Deshacer";
+    b.addEventListener("click",function(){ hideToast(); fn(); });
     el.appendChild(b);
   }
+  addBtn(actionFn, actionLabel);
+  addBtn(secondFn, secondLabel);
   root.appendChild(el);
   clearTimeout(toastTimer);
-  toastTimer=setTimeout(hideToast, undoFn?7000:3600);
+  toastTimer=setTimeout(hideToast, (actionFn||secondFn)?10000:4200);
 }
 function hideToast(){ document.getElementById("toast-root").innerHTML=""; }
 
@@ -785,13 +796,16 @@ function dueRow(d, withActions){
   var actions="";
   if(withActions){
     if(d.active) actions += '<button type="button" class="pay-btn" data-action="pay-due" data-id="'+esc(d.id)+'">Pagar</button>';
-    if(d.active) actions += '<button type="button" class="cal-btn" data-action="export-ics-one" data-id="'+esc(d.id)+'" aria-label="Agregar '+esc(d.name)+' al calendario">📅 Calendario</button>';
+    if(d.active) actions += '<button type="button" class="google-btn" data-action="google-due" data-id="'+esc(d.id)+'" aria-label="Agregar '+esc(d.name)+' a Google Calendar">📅 Google</button>';
+    if(d.active) actions += '<button type="button" class="cal-btn" data-action="export-ics-one" data-id="'+esc(d.id)+'" aria-label="Exportar '+esc(d.name)+' como archivo .ics">.ics</button>';
     actions += '<button type="button" class="icon-btn" data-action="edit-due" data-id="'+esc(d.id)+'" aria-label="Editar">✎</button>';
     actions += '<button type="button" class="icon-btn" data-action="toggle-due" data-id="'+esc(d.id)+'" aria-label="'+(d.active?"Desactivar":"Activar")+'">'+(d.active?"⏸":"▶")+"</button>";
     actions += '<button type="button" class="icon-btn danger" data-action="del-due" data-id="'+esc(d.id)+'" aria-label="Eliminar">🗑</button>';
   }
+  var googleBadge = (d.active && d.googleStatus)
+    ? ' <span class="badge '+(d.googleStatus==="pendiente"?"amber":"grey")+'">Google: '+d.googleStatus+"</span>" : "";
   return '<div class="row due-row"><div class="grow"><div class="title">'+esc(d.name)+
-    ' <span class="badge '+st.cls+'">'+esc(st.label)+'</span></div>'+
+    ' <span class="badge '+st.cls+'">'+esc(st.label)+"</span>"+googleBadge+'</div>'+
     '<div class="meta">'+meta.split("<br>").map(function(part){ return esc(part); }).join("<br>")+'</div></div>'+
     '<div class="amt">'+eur(d.amount)+'</div>'+actions+"</div>";
 }
@@ -958,13 +972,14 @@ function renderVencimientos(){
     '<div class="t"><div class="k">Próximos 7 días</div><div class="v">'+next7.length+"</div></div>"+
     '<div class="t"><div class="k">Estimado '+esc(MESES[+ui.month.slice(5,7)-1])+'</div><div class="v">'+eur(est.total)+"</div></div></div>"+
     '<div class="btn-stack"><button type="button" class="btn primary" data-action="add-due">＋ Agregar vencimiento</button>'+
-    '<button type="button" class="btn teal" data-action="export-ics-all">📅 Agregar vencimientos al calendario</button></div>'+
-    '<div class="info-box">📅 <b>Recordatorios en tu calendario:</b> al tocar el botón se descarga un archivo '+
-    '(<b>.ics</b>) con todos los vencimientos activos; abrilo con el calendario del teléfono (Google Calendar / Android) '+
-    'para importarlo y recibir el aviso aunque la app esté cerrada. <b>El calendario avisa siempre un día antes '+
-    'a las 09:00</b>, para que puedas verificar el saldo de la cuenta: si un vencimiento es el día 15, el aviso '+
-    'llega el 14. También podés exportar uno solo con su botón <b>Calendario</b>. Si ya los habías importado antes '+
-    'o cambiás un vencimiento, borrá el evento viejo del calendario y volvé a exportarlo e importarlo: no se sincroniza solo.</div>';
+    '<button type="button" class="btn teal" data-action="export-ics-all">📅 Exportar todos como .ics</button></div>'+
+    '<div class="info-box">📅 <b>Google Calendar semi-automático:</b> con el botón <b>Google</b> de cada vencimiento, '+
+    'Casa Tracker abre Google Calendar con el aviso ya completado y vos solo tocás <b>Guardar</b> en Google. '+
+    'El evento se crea <b>el día anterior a las 09:00</b> para verificar el saldo: si vence el 15, avisa el 14. '+
+    'No es sincronización automática: si cambiás o eliminás un vencimiento acá, el evento en Google no se ajusta solo; '+
+    'actualizalo con el botón Google (y borrá el anterior) o borralo en Google.<br><br>'+
+    '<b>Alternativa .ics:</b> el archivo .ics (botón de arriba o el <b>.ics</b> de cada vencimiento) lleva la alarma '+
+    'exacta un día antes y es la opción precisa para vencimientos de fin de mes. Abrilo con el calendario del teléfono para importarlo.</div>';
   html+=group("🔴 Vencidos", overdue, "Nada vencido. Bien ahí. ✅");
   html+=group("🟠 Próximos 7 días", next7, "Nada vence esta semana.");
   html+=group("📅 Más adelante", later, "No hay vencimientos más adelante.");
@@ -1295,7 +1310,7 @@ function dueForm(existing){
       }).join("")+"</select></div>"+
     '<div class="field"><label for="d-warn">Avisar días antes (en la app)</label>'+
       '<input id="d-warn" type="number" min="0" max="60" step="1" value="'+esc(d.warnDays)+'">'+
-      '<div class="hint">Solo para el aviso dentro de la app. El calendario siempre avisa un día antes.</div></div></div>'+
+      '<div class="hint">Solo para el aviso dentro de la app. En Google Calendar el aviso queda el día anterior a las 09:00.</div></div></div>'+
     '<div class="field"><label for="d-cat">Categoría del gasto</label><select id="d-cat">'+
       optionsHtml(state.categories.gasto, d.category)+"</select></div>"+
     '<div class="field"><label for="d-account">Banco de donde se descuenta *</label>'+
@@ -1354,17 +1369,28 @@ function dueForm(existing){
       who:sheet.querySelector("#d-who").value,
       note:sheet.querySelector("#d-note").value.trim(),
       anchorDay:parseDate(date).d};
+    var savedDue;
     if(isEdit){
       var dateChanged = existing.date!==date;
       Object.keys(data).forEach(function(k){ existing[k]=data[k]; });
       if(dateChanged) existing.lastPaidFor=null;
-      toast("Vencimiento actualizado.");
+      if(existing.active) existing.googleStatus="pendiente";
+      savedDue=existing;
     }else{
-      data.id=uid(); data.active=true; data.lastPaidFor=null;
+      data.id=uid(); data.active=true; data.lastPaidFor=null; data.googleStatus="pendiente";
       state.dues.push(data);
-      toast("Vencimiento «"+name+"» guardado para el "+fmtDate(date)+".");
+      savedDue=data;
     }
     save(); closeSheet(); renderAll();
+    if(isEdit && savedDue.active){
+      toast("Vencimiento actualizado. Google: pendiente — el evento en Google no se ajusta solo.",
+        false, function(){ openGoogleForDue(savedDue,true); }, "Actualizar en Google Calendar");
+    }else if(!isEdit){
+      toast("Vencimiento «"+name+"» guardado para el "+fmtDate(date)+". Google: pendiente.",
+        false, function(){ openGoogleForDue(savedDue,false); }, "Agregar a Google Calendar");
+    }else{
+      toast("Vencimiento actualizado.");
+    }
   });
 }
 
@@ -1426,10 +1452,18 @@ function payDueForm(due){
       fixed:due.fixedVar==="fijo", dueId:due.id, dueDate:due.date
     });
     due.lastPaidFor=due.date;
-    if(due.freq==="unica"){ due.active=false; }
+    var wasUnique=due.freq==="unica";
+    if(wasUnique){ due.active=false; }
     else{ due.date=addMonthsClamped(due.date,freqMonths(due.freq),due.anchorDay); }
     save(); closeSheet(); renderAll();
-    toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+". Gasto creado en "+due.category+".");
+    if(wasUnique){
+      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+        ". Si habías creado el aviso en Google Calendar, ya podés borrar ese evento.",
+        false, function(){ openGoogleSearch(due.name); }, "Abrir Google Calendar");
+    }else{
+      toast("Pago de "+eur(amount)+" registrado desde "+accountName(payAccountId)+
+        ". Gasto creado en "+due.category+". El aviso recurrente de Google sigue cubriendo el próximo período.");
+    }
   });
 }
 
@@ -1514,6 +1548,80 @@ function accountsForm(){
     save(); renderAll(); accountsForm();
     toast("Cuenta «"+name+"» agregada con saldo inicial "+eur(initial)+".");
   });
+}
+
+/* ---------- Google Calendar semi-automático (enlace TEMPLATE, sin OAuth) ----------
+   Casa Tracker prepara el evento y Juan toca Guardar en Google. Como el enlace
+   no permite fijar la notificación, el evento se crea el día ANTERIOR al
+   vencimiento a las 09:00 (Europe/Rome), 30 min: vence el 15, avisa el 14.
+   Cambios/borrados en la app NO se reflejan solos en Google. */
+function googleRecurImperfect(d){
+  var p=parseDate(d.date), anchor=d.anchorDay||(p?p.d:1);
+  if(d.freq==="anual") return !!(p && ((p.m===2&&anchor>=29)||(p.m===3&&anchor===1)));
+  if(freqMonths(d.freq)>0) return anchor===29||anchor===30;
+  return false;
+}
+function googleRecur(d){
+  var step=freqMonths(d.freq);
+  if(!step) return null;
+  var p=parseDate(d.date), anchor=d.anchorDay||(p?p.d:1);
+  if(d.freq==="anual") return "RRULE:FREQ=YEARLY";
+  var rule="RRULE:FREQ=MONTHLY"+(step>1?";INTERVAL="+step:"");
+  if(anchor===1) rule+=";BYMONTHDAY=-1";       /* vence el 1: evento último día del mes anterior */
+  else if(anchor>=31) rule+=";BYMONTHDAY=-2";  /* vence último día: evento anteúltimo */
+  else rule+=";BYMONTHDAY="+(anchor-1);
+  return rule;
+}
+function googleCalendarUrl(d){
+  var eventDate=addDays(d.date,-1);
+  var ep=parseDate(eventDate);
+  var stamp=ep.y+pad2(ep.m)+pad2(ep.d);
+  var amountTxt=d.amount>0 ? amountInputValue(d.amount)+" €" : null;
+  var title="Mañana vence "+d.name+(amountTxt?(" ("+amountTxt+")"):"")+" — verificar saldo";
+  var details=[
+    "Mañana ("+fmtDate(d.date)+") vence "+d.name+".",
+    "Verificá el saldo en "+accountName(d.accountId,d.account)+" antes de que se descuente.",
+    "Importe estimado: "+(amountTxt||"sin importe cargado")+
+      (d.fixedVar==="variable"?" (variable, puede cambiar)":" (fijo)"),
+    "Banco/cuenta de donde se descuenta: "+accountName(d.accountId,d.account),
+    "Categoría: "+d.category,
+    "Frecuencia: "+freqLabel(d.freq),
+    "Quién paga: "+d.who
+  ];
+  if(d.note) details.push("Nota: "+d.note);
+  if(googleRecurImperfect(d))
+    details.push("Ojo: por caer a fin de mes, en meses cortos este aviso de Google puede correrse un día. Para el aviso exacto un día antes, usá la exportación .ics de Casa Tracker.");
+  details.push("Evento preparado por Casa Tracker (semi-automático): si el vencimiento cambia o se elimina en la app, actualizalo o borralo también acá en Google Calendar.");
+  var params=[
+    "action=TEMPLATE",
+    "text="+encodeURIComponent(title),
+    "dates="+stamp+"T090000/"+stamp+"T093000",
+    "details="+encodeURIComponent(details.join("\n")),
+    "ctz="+encodeURIComponent("Europe/Rome")
+  ];
+  var recur=googleRecur(d);
+  if(recur) params.push("recur="+encodeURIComponent(recur));
+  return "https://calendar.google.com/calendar/render?"+params.join("&");
+}
+function openExternal(url){
+  var w=window.open(url,"_blank","noopener");
+  if(!w){
+    var a=document.createElement("a");
+    a.href=url; a.target="_blank"; a.rel="noopener";
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+}
+function openGoogleForDue(d, isUpdate){
+  if(!d) return;
+  openExternal(googleCalendarUrl(d));
+  d.googleStatus="abierto"; /* abierto ≠ guardado: Juan todavía toca Guardar en Google */
+  save(); renderAll();
+  toast(isUpdate
+    ? "Se abrió Google Calendar con el evento actualizado: tocá Guardar y borrá el evento anterior de «"+d.name+"» en Google para no duplicar."
+    : "Se abrió Google Calendar con el aviso listo (día anterior, 09:00): tocá Guardar en Google para que quede creado.");
+}
+function openGoogleSearch(name){
+  openExternal("https://calendar.google.com/calendar/r/search?q="+encodeURIComponent(name||""));
 }
 
 /* ---------- Recordatorios en calendario (.ics, RFC 5545) ---------- */
@@ -1780,22 +1888,34 @@ document.addEventListener("click",function(e){
   else if(action==="add-due") dueForm(null);
   else if(action==="edit-due"){ var d=findDue(id); if(d) dueForm(d); }
   else if(action==="pay-due"){ var pd=findDue(id); if(pd) payDueForm(pd); }
+  else if(action==="google-due"){
+    var gd=findDue(id); if(gd && gd.active) openGoogleForDue(gd,false);
+  }
   else if(action==="toggle-due"){
     var td=findDue(id); if(!td) return;
-    td.active=!td.active; save(); renderAll();
-    toast(td.active?("Vencimiento «"+td.name+"» activado."):("Vencimiento «"+td.name+"» desactivado."));
+    td.active=!td.active;
+    if(td.active) td.googleStatus="pendiente";
+    save(); renderAll();
+    if(td.active){
+      toast("Vencimiento «"+td.name+"» activado. Google: pendiente.",
+        false, function(){ openGoogleForDue(td,false); }, "Agregar a Google Calendar");
+    }else{
+      toast("Vencimiento «"+td.name+"» desactivado. Borrá también el evento en Google Calendar: no se borra solo.",
+        false, function(){ openGoogleSearch(td.name); }, "Abrir Google Calendar");
+    }
   }
   else if(action==="del-due"){
     var dd=findDue(id); if(!dd) return;
     confirmSheet("Eliminar vencimiento",
-      "¿Seguro que querés eliminar <b>"+esc(dd.name)+"</b>? Los gastos ya pagados no se borran.",
+      "¿Seguro que querés eliminar <b>"+esc(dd.name)+"</b>? Los gastos ya pagados no se borran. "+
+      "El evento en Google Calendar <b>no se borra solo</b>: borralo también ahí.",
       "Sí, eliminar", true, function(){
         var idx=state.dues.indexOf(dd);
         state.dues.splice(idx,1); save(); renderAll();
-        toast("Vencimiento eliminado.", false, function(){
+        toast("Vencimiento eliminado. Borrá también el evento en Google Calendar.", false, function(){
           state.dues.splice(Math.min(idx,state.dues.length),0,dd);
           save(); renderAll(); toast("Vencimiento recuperado.");
-        });
+        }, "Deshacer", function(){ openGoogleSearch(dd.name); }, "Abrir Google Calendar");
       });
   }
   else if(action==="export-ics-all") exportDuesICS(activeDues(), "casa-tracker-vencimientos.ics");
@@ -1863,7 +1983,7 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   sanitizeState:sanitizeState, movementsCSV:movementsCSV,
   accountBalance:accountBalance, totalBalance:totalBalance,
   buildCalendarICS:buildCalendarICS, icsEscape:icsEscape, icsFileSlug:icsFileSlug,
-  exportDuesICS:exportDuesICS,
+  exportDuesICS:exportDuesICS, googleCalendarUrl:googleCalendarUrl, addDays:addDays,
   getState:function(){ return state; }};
 </script>
 <script>
