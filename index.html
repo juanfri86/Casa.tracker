@@ -206,6 +206,15 @@
   .acct-total .v{font-size:24px;font-weight:bold}
   .acct-edit{border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
   .acct-edit .row{border-bottom:none;padding:4px 0}
+  .acct-counter{background:var(--teal-soft);border-radius:12px;padding:12px 14px;margin:10px 0;font-size:14px}
+  .acct-section{font-size:13px;font-weight:bold;color:var(--teal-dark);margin:16px 0 4px;text-transform:uppercase;letter-spacing:.04em}
+  @media (prefers-color-scheme: dark){.acct-section{color:var(--teal)}}
+  .acct-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+  .acct-actions .btn{width:100%;padding:10px 8px;min-height:46px;font-size:13.5px}
+  .acct-actions .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn.archive-btn{background:var(--amber-soft);color:var(--amber);border:1.5px solid var(--amber)}
+  .btn.delete-btn{background:var(--red-soft);color:var(--red);border:1.5px solid var(--red)}
+  .btn.move-btn{background:var(--bg);color:var(--muted);border:1.5px solid var(--line)}
   .form-error{background:var(--red-soft);color:var(--red);border-radius:10px;padding:10px 12px;font-size:13.5px;margin:10px 0;display:none}
   .sheet-actions{display:grid;grid-template-columns:1fr 1.4fr;gap:10px;margin-top:16px}
   .sheet-actions .btn{width:100%}
@@ -293,12 +302,13 @@
 
 var LS_KEY = "casa-tracker-v1";
 var MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+var MAX_BANKS = 19;
 function defaultAccounts(){
   return [
-    {id:"banco-1", name:"Banco 1", initialBalance:0},
-    {id:"banco-2", name:"Banco 2", initialBalance:0},
-    {id:"banco-3", name:"Banco 3", initialBalance:0},
-    {id:"efectivo", name:"Efectivo", initialBalance:0}
+    {id:"banco-1", name:"Banco 1", kind:"banco", archived:false, initialBalance:0},
+    {id:"banco-2", name:"Banco 2", kind:"banco", archived:false, initialBalance:0},
+    {id:"banco-3", name:"Banco 3", kind:"banco", archived:false, initialBalance:0},
+    {id:"efectivo", name:"Efectivo", kind:"efectivo", archived:false, initialBalance:0}
   ];
 }
 function normalizeName(x){
@@ -403,7 +413,7 @@ function amountInputValue(n){ return (Number(n)||0).toFixed(2).replace(".",",");
 /* ---------- Estado y persistencia ---------- */
 function defaultState(){
   return {
-    version:2,
+    version:3,
     accounts:defaultAccounts(),
     movements:[],
     dues:[],
@@ -417,17 +427,26 @@ function sanitizeState(raw){
   if(!raw || typeof raw!=="object") return null;
   var st = defaultState();
   if(Array.isArray(raw.accounts) && raw.accounts.length){
-    var seenId={}, seenName={}, accts=[];
-    raw.accounts.forEach(function(a){
+    var seenId={}, seenName={}, accts=[], seenCash=false;
+    raw.accounts.forEach(function(a, idx){
       if(!a || typeof a!=="object") return;
       var name=String(a.name||"").trim(); if(!name) return;
       var id=String(a.id||"cuenta-"+normalizeName(name).replace(/[^a-z0-9]+/g,"-"));
       if(seenId[id] || seenName[normalizeName(name)]) return;
       seenId[id]=1; seenName[normalizeName(name)]=1;
-      accts.push({id:id, name:name,
-        initialBalance: isFinite(Number(a.initialBalance))?round2(Number(a.initialBalance)):0});
+      var kind=(a.kind==="efectivo"||a.type==="efectivo"||id==="efectivo")?"efectivo":"banco";
+      if(kind==="efectivo" && seenCash) kind="banco"; /* Efectivo no se duplica */
+      if(kind==="efectivo") seenCash=true;
+      accts.push({id:id, name:name, kind:kind,
+        archived: a.archived===true || a.active===false || a.status==="archivado" || a.status==="archived",
+        initialBalance: isFinite(Number(a.initialBalance))?round2(Number(a.initialBalance)):0,
+        _order: isFinite(Number(a.order))?Number(a.order):idx, _idx:idx});
     });
-    if(accts.length) st.accounts=accts;
+    if(accts.length){
+      accts.sort(function(x,y){ return (x._order-y._order)||(x._idx-y._idx); });
+      accts.forEach(function(a){ delete a._order; delete a._idx; });
+      st.accounts=accts;
+    }
   }
   function ensureAccount(accountId, accountName){
     var i;
@@ -437,12 +456,16 @@ function sanitizeState(raw){
     var name=String(accountName||"").trim();
     if(!name || normalizeName(name)==="banco"){
       for(i=0;i<st.accounts.length;i++) if(st.accounts[i].id==="banco-1") return st.accounts[i];
-      var b1={id:"banco-1",name:"Banco 1",initialBalance:0}; st.accounts.unshift(b1); return b1;
+      var b1={id:"banco-1",name:"Banco 1",kind:"banco",archived:false,initialBalance:0};
+      st.accounts.unshift(b1); return b1;
     }
     for(i=0;i<st.accounts.length;i++)
       if(normalizeName(st.accounts[i].name)===normalizeName(name)) return st.accounts[i];
+    var hasCash=st.accounts.some(function(a){return a.kind==="efectivo";});
     var created={id: accountId?String(accountId):("cuenta-"+normalizeName(name).replace(/[^a-z0-9]+/g,"-")),
-      name:name, initialBalance:0};
+      name:name,
+      kind:(normalizeName(name)==="efectivo"&&!hasCash)?"efectivo":"banco",
+      archived:false, initialBalance:0};
     /* evitar colisión de id con otra cuenta */
     var base=created.id, n=2;
     while(st.accounts.some(function(a){return a.id===created.id;})){ created.id=base+"-"+n; n++; }
@@ -510,6 +533,21 @@ function sanitizeState(raw){
     });
   }
   if(raw.lastBackup && !isNaN(Date.parse(raw.lastBackup))) st.lastBackup=raw.lastBackup;
+  /* Invariante: siempre al menos 1 banco activo (Efectivo no cuenta).
+     Si un backup trae más de 19 bancos se conservan todos; solo se
+     bloquea agregar nuevos hasta bajar de 19 eliminando. */
+  var banksOnly=st.accounts.filter(function(a){return a.kind!=="efectivo";});
+  if(!banksOnly.length){
+    var newId="banco-1", nn=1;
+    while(st.accounts.some(function(a){return a.id===newId;})){ nn++; newId="banco-"+nn; }
+    var newName="Banco 1"; nn=1;
+    while(st.accounts.some(function(a){return normalizeName(a.name)===normalizeName(newName);})){
+      nn++; newName="Banco "+nn;
+    }
+    st.accounts.unshift({id:newId,name:newName,kind:"banco",archived:false,initialBalance:0});
+  }else if(!banksOnly.some(function(a){return !a.archived;})){
+    banksOnly[0].archived=false;
+  }
   return st;
 }
 function loadState(){
@@ -537,7 +575,8 @@ function save(){
 var ui = {
   tab:"inicio",
   month: todayStr().slice(0,7),
-  search:"", filterType:"todos", filterCat:"todas"
+  search:"", filterType:"todos", filterCat:"todas",
+  accountsExpanded:{inicio:false, reporte:false, backup:false}
 };
 
 /* ---------- Cálculos ---------- */
@@ -658,32 +697,104 @@ function accountMonthStats(accountId, ym){
   });
   return {income:inc, expense:exp, transfers:transf, net:round2(inc-exp)};
 }
+function isCashAccount(a){ return !!a && a.kind==="efectivo"; }
+function bankAccounts(){ return state.accounts.filter(function(a){return !isCashAccount(a);}); }
+function cashAccount(){ return state.accounts.filter(isCashAccount)[0]||null; }
+function activeAccounts(){ return state.accounts.filter(function(a){return !a.archived;}); }
+function archivedAccounts(){ return state.accounts.filter(function(a){return !!a.archived;}); }
+function activeBanks(){ return bankAccounts().filter(function(a){return !a.archived;}); }
+function bankCount(){ return bankAccounts().length; }
+function canAddBank(){ return bankCount()<MAX_BANKS; }
+function isLastActiveBank(a){
+  return !!a && !isCashAccount(a) && !a.archived && activeBanks().length<=1;
+}
+function accountUsage(id){
+  var mov=0, dues=0;
+  state.movements.forEach(function(m){ if(m.accountId===id||m.toAccountId===id) mov++; });
+  state.dues.forEach(function(d){ if(d.accountId===id) dues++; });
+  return {movements:mov, dues:dues, total:mov+dues};
+}
+/* Selectores: solo cuentas activas. Si el valor actual es una cuenta
+   archivada (vencimiento/movimiento viejo), se muestra marcada como
+   archivada para poder verla y elegir una activa sin romper nada;
+   ninguna otra archivada aparece. */
 function accountOptionsHtml(selectedId){
-  return state.accounts.map(function(a){
-    return '<option value="'+esc(a.id)+'"'+(a.id===selectedId?" selected":"")+">"+esc(a.name)+"</option>";
+  return state.accounts.filter(function(a){
+    return !a.archived || a.id===selectedId;
+  }).map(function(a){
+    return '<option value="'+esc(a.id)+'"'+(a.id===selectedId?" selected":"")+">"+
+      esc(a.name)+(a.archived?" (archivado)":"")+"</option>";
   }).join("");
 }
 function defaultAccountId(){
-  return accountById("banco-1") ? "banco-1" : (state.accounts[0]&&state.accounts[0].id);
+  var b1=accountById("banco-1");
+  if(b1 && !b1.archived) return "banco-1";
+  var ab=activeBanks()[0];
+  if(ab) return ab.id;
+  var aa=activeAccounts()[0];
+  return aa?aa.id:(state.accounts[0]&&state.accounts[0].id);
 }
-function balancesCardHtml(withMonth){
+function accountRowHtml(a, withMonth){
+  var b=accountBalance(a.id);
+  var meta="Saldo inicial "+eur(b.initial);
+  if(b.future) meta+=" · con movimientos futuros: "+eur(b.projected);
+  if(withMonth){
+    var st=accountMonthStats(a.id, ui.month);
+    meta+="<br>"+esc(monthLabel(ui.month))+": ingresos "+eur(st.income)+" · gastos "+eur(st.expense)+
+      " · neto "+eur(st.net)+(st.transfers?(" · transferencias "+(st.transfers>0?"+":"−")+eur(Math.abs(st.transfers))):"");
+  }
+  var badge=a.archived?' <span class="badge grey">Archivado</span>':"";
+  return '<div class="row"><div class="grow"><div class="title">'+esc(a.name)+badge+'</div>'+
+    '<div class="meta">'+meta+"</div></div>"+
+    '<div class="amt '+(b.current<0?"neg":"")+'">'+eur(b.current)+"</div></div>";
+}
+function balancesCardHtml(withMonth, context){
+  context=context||"inicio";
+  var expanded=!!ui.accountsExpanded[context];
+  var active=activeAccounts(), archived=archivedAccounts();
+  var archivedRelevant=archived.filter(function(a){
+    if(accountBalance(a.id).current!==0) return true;
+    if(withMonth){
+      var st=accountMonthStats(a.id, ui.month);
+      return st.income!==0||st.expense!==0||st.transfers!==0;
+    }
+    return false;
+  });
+  var archivedTotal=round2(archived.reduce(function(acc,a){
+    return acc+accountBalance(a.id).current;
+  },0));
+  var visibleActive=(expanded||active.length<=4)?active:active.slice(0,4);
   var html='<div class="card"><h2>🏦 Saldo acumulado por cuenta <span class="sub">saldo inicial + movimientos hasta hoy; separado del balance del mes</span></h2>'+
     '<div class="acct-total"><span class="muted">Total en bancos y efectivo</span>'+
     '<span class="v">'+eur(totalBalance())+"</span></div>";
-  state.accounts.forEach(function(a){
-    var b=accountBalance(a.id);
-    var meta="Saldo inicial "+eur(b.initial);
-    if(b.future) meta+=" · con movimientos futuros: "+eur(b.projected);
-    if(withMonth){
-      var st=accountMonthStats(a.id, ui.month);
-      meta+="<br>"+esc(monthLabel(ui.month))+": ingresos "+eur(st.income)+" · gastos "+eur(st.expense)+
-        " · neto "+eur(st.net)+(st.transfers?(" · transferencias "+(st.transfers>0?"+":"−")+eur(Math.abs(st.transfers))):"");
-    }
-    html+='<div class="row"><div class="grow"><div class="title">'+esc(a.name)+'</div>'+
-      '<div class="meta">'+meta+"</div></div>"+
-      '<div class="amt '+(b.current<0?"neg":"")+'">'+eur(b.current)+"</div></div>";
-  });
-  html+='<div class="btn-stack"><button type="button" class="btn ghost small-btn" data-action="manage-accounts">✎ Editar bancos y saldos iniciales</button></div></div>';
+  if(archivedTotal!==0){
+    html+='<div class="meta muted small" style="padding:6px 2px 0">El total incluye '+eur(archivedTotal)+
+      ' en cuentas archivadas.</div>';
+  }
+  visibleActive.forEach(function(a){ html+=accountRowHtml(a,withMonth); });
+  if(expanded && archivedRelevant.length){
+    html+='<div class="acct-section">Archivadas (incluidas en el total)</div>';
+    archivedRelevant.forEach(function(a){ html+=accountRowHtml(a,withMonth); });
+  }
+  if(expanded && archived.length>archivedRelevant.length){
+    html+='<div class="meta muted small" style="padding:8px 2px 0">Hay '+
+      (archived.length-archivedRelevant.length)+
+      ' cuenta(s) archivada(s) con saldo € 0,00'+(withMonth?" y sin movimiento este mes":"")+
+      ': se ven en “Editar bancos”.</div>';
+  }
+  var needsToggle=active.length>4||archivedRelevant.length>0;
+  html+='<div class="btn-stack">';
+  if(needsToggle){
+    var label;
+    if(expanded) label="Ver menos";
+    else if(active.length>4) label="Ver todas las cuentas ("+active.length+" activas"+
+      (archivedRelevant.length?(" + "+archivedRelevant.length+" archivada(s) con saldo"):"")+")";
+    else label="Ver cuentas archivadas con saldo ("+archivedRelevant.length+")";
+    html+='<button type="button" class="btn ghost small-btn" data-action="toggle-accounts" data-context="'+
+      esc(context)+'">'+esc(label)+"</button>";
+  }
+  html+='<button type="button" class="btn ghost small-btn" data-action="manage-accounts">✎ Editar bancos y saldos iniciales ('+
+    bankCount()+"/"+MAX_BANKS+' bancos)</button></div></div>';
   return html;
 }
 
@@ -703,9 +814,10 @@ function toast(msg, isError, actionFn, actionLabel, secondFn, secondLabel){
   }
   addBtn(actionFn, actionLabel);
   addBtn(secondFn, secondLabel);
+  if(!actionFn && !secondFn) el.style.pointerEvents="none";
   root.appendChild(el);
   clearTimeout(toastTimer);
-  toastTimer=setTimeout(hideToast, (actionFn||secondFn)?10000:4200);
+  toastTimer=setTimeout(hideToast, (actionFn||secondFn)?10000:3200);
 }
 function hideToast(){ document.getElementById("toast-root").innerHTML=""; }
 
@@ -767,12 +879,16 @@ function renderNav(){
 function setTab(tab){ ui.tab=tab; renderAll(); window.scrollTo(0,0); }
 
 /* ---------- Filas reutilizables ---------- */
+function accountLabel(id, fallback){
+  var a=accountById(id);
+  return accountName(id,fallback)+((a&&a.archived)?" (archivado)":"");
+}
 function movementRow(m, withActions){
   var isTr = m.type==="transferencia";
   var sign = m.type==="ingreso" ? "+" : (isTr ? "⇄" : "−");
   var meta = isTr
-    ? [fmtDate(m.date), accountName(m.accountId,m.account)+" → "+accountName(m.toAccountId,m.toAccount)].join(" · ")
-    : [fmtDate(m.date), m.category, accountName(m.accountId,m.account), m.who].join(" · ");
+    ? [fmtDate(m.date), accountLabel(m.accountId,m.account)+" → "+accountLabel(m.toAccountId,m.toAccount)].join(" · ")
+    : [fmtDate(m.date), m.category, accountLabel(m.accountId,m.account), m.who].join(" · ");
   if(m.type==="gasto") meta += " · " + (m.fixed?"Fijo":"Variable");
   if(m.note) meta += " · " + m.note;
   var actions = withActions ?
@@ -785,12 +901,12 @@ function movementRow(m, withActions){
 function dueRow(d, withActions){
   var st = d.active ? dueStatus(d) : {label:"Desactivado", cls:"grey"};
   var meta = [fmtDate(d.date), freqLabel(d.freq), d.category,
-    "🏦 "+accountName(d.accountId,d.account), d.who,
+    "🏦 "+accountLabel(d.accountId,d.account), d.who,
     d.fixedVar==="fijo"?"Importe fijo":"Importe variable"].join(" · ");
   if(d.note) meta += " · " + d.note;
   if(d.active){
     var bal=accountBalance(d.accountId).current;
-    meta += "<br>Saldo en "+accountName(d.accountId,d.account)+": "+eur(bal)+
+    meta += "<br>Saldo en "+accountLabel(d.accountId,d.account)+": "+eur(bal)+
       (d.amount?(" · después de pagar: "+eur(round2(bal-d.amount))):"");
   }
   var actions="";
@@ -854,7 +970,7 @@ function renderInicio(){
     '<div class="big">'+eur(t.balance)+'</div><div class="saved">'+esc(savedTxt)+'</div>'+
     '<div class="inc-exp"><div class="box"><div class="t">Ingresos</div><div class="v">'+eur(t.income)+'</div></div>'+
     '<div class="box"><div class="t">Gastos</div><div class="v">'+eur(t.expense)+'</div></div></div></div>';
-  html += balancesCardHtml(false);
+  html += balancesCardHtml(false,"inicio");
   html += '<div class="quick quick4">'+
     '<button type="button" class="q-gasto" data-action="add-mov" data-type="gasto">＋ Gasto</button>'+
     '<button type="button" class="q-ingreso" data-action="add-mov" data-type="ingreso">＋ Ingreso</button>'+
@@ -1017,7 +1133,7 @@ function renderReporte(){
       '<div class="d">gasto diario promedio '+eur(dailyAvg)+"</div></div>"+
     "</div></div>";
 
-  html+=balancesCardHtml(true);
+  html+=balancesCardHtml(true,"reporte");
   html+='<div class="card"><h2>Gastos fijos vs. variables</h2>';
   if(t.expense>0){
     html+='<div class="bar split"><i class="fixed" style="width:'+fixedPct.toFixed(1)+'%"></i>'+
@@ -1087,7 +1203,9 @@ function renderBackup(){
     'Los datos viven en este teléfono: si se borra el navegador, se pierden. Exportá el JSON ahora.</div>';
   html+='<div class="card"><h2>Backup de datos</h2>'+
     '<p class="small muted" style="margin-top:0">'+state.movements.length+" movimientos · "+
-    state.dues.length+" vencimientos · "+state.accounts.length+" bancos/cuentas · "+esc(lastBackupLabel())+"</p>"+
+    state.dues.length+" vencimientos · "+bankCount()+"/"+MAX_BANKS+" bancos ("+activeBanks().length+
+    " activos, "+bankAccounts().filter(function(a){return a.archived;}).length+" archivados)"+
+    (cashAccount()?" + Efectivo"+(cashAccount().archived?" archivado":""):"")+" · "+esc(lastBackupLabel())+"</p>"+
     '<div class="btn-stack">'+
     '<button type="button" class="btn primary" data-action="export-json">⬇ Exportar backup JSON</button>'+
     '<button type="button" class="btn ghost" data-action="import-json">⬆ Importar backup JSON</button>'+
@@ -1096,7 +1214,7 @@ function renderBackup(){
     '<p class="small muted">Guardá el archivo JSON en un lugar seguro (Drive, mail a vos mismo, etc.). '+
     'Al importar podés reemplazar todo o fusionar sin duplicar.</p></div>';
 
-  html+=balancesCardHtml(false);
+  html+=balancesCardHtml(false,"backup");
   html+='<div class="card"><h2>Presupuestos mensuales por categoría</h2>'+
     '<p class="small muted" style="margin-top:0">Dejá vacío si no querés límite. La app avisa al llegar al 80%.</p>'+
     state.categories.gasto.map(function(c){
@@ -1114,7 +1232,7 @@ function renderBackup(){
     '<p class="small muted">También podés crear una categoría al cargar un movimiento, escribiéndola en el formulario.</p></div>';
 
   html+='<div class="card"><h2>Zona de peligro</h2>'+
-    '<p class="small muted" style="margin-top:0">Borra todos los movimientos, vencimientos, categorías personalizadas y presupuestos de este teléfono. No se puede deshacer.</p>'+
+    '<p class="small muted" style="margin-top:0">Borra todos los movimientos, vencimientos, categorías personalizadas y presupuestos de este teléfono, y los bancos vuelven a Banco 1, Banco 2, Banco 3 y Efectivo. No se puede deshacer.</p>'+
     '<button type="button" class="btn danger" data-action="wipe">🗑 Borrar todos los datos</button></div>';
   document.getElementById("view-backup").innerHTML=html;
   document.querySelectorAll("[data-budget-cat]").forEach(function(inp){
@@ -1153,7 +1271,12 @@ function fieldError(sheet,msg){
 
 function movementForm(existing, presetType){
   var isEdit=!!existing;
-  var secondAccount = state.accounts.filter(function(a){return a.id!==defaultAccountId();})[0];
+  if(!isEdit && presetType==="transferencia" && activeAccounts().length<2){
+    toast("Para transferir necesitás al menos 2 cuentas activas. Agregá o reactivá un banco (o Efectivo).",true);
+    accountsForm();
+    return;
+  }
+  var secondAccount = activeAccounts().filter(function(a){return a.id!==defaultAccountId();})[0];
   var m=existing||{type:presetType||"gasto", amount:"", date:todayStr(), desc:"",
     category:"", accountId:defaultAccountId(),
     toAccountId: secondAccount?secondAccount.id:defaultAccountId(),
@@ -1229,17 +1352,28 @@ function movementForm(existing, presetType){
     if(!selA||!hint) return;
     var bal=accountBalance(selA.value).current;
     var amt=parseAmount(sheet.querySelector("#f-amount").value);
-    var txt="Saldo actual de "+accountName(selA.value)+": "+eur(bal);
+    var txt="Saldo actual de "+accountLabel(selA.value)+": "+eur(bal);
     if(!isNaN(amt)&&amt>0){
       if(type==="ingreso") txt+=" · después del ingreso: "+eur(round2(bal+amt));
       else txt+=" · después: "+eur(round2(bal-amt));
     }
+    var selAcct=accountById(selA.value);
+    if(selAcct && selAcct.archived)
+      txt+=" · ⚠ Cuenta archivada: elegí una activa si querés mover este movimiento.";
     hint.textContent=txt;
   }
   sheet.querySelector("#f-account").addEventListener("change",updateAccountHint);
   sheet.querySelector("#f-amount").addEventListener("input",updateAccountHint);
   sheet.querySelectorAll("[data-seg-type]").forEach(function(b){
-    b.addEventListener("click",function(){ type=b.getAttribute("data-seg-type"); paintSeg(); });
+    b.addEventListener("click",function(){
+      var next=b.getAttribute("data-seg-type");
+      if(next==="transferencia" && activeAccounts().length<2 &&
+         !(isEdit && existing.type==="transferencia")){
+        fieldError(sheet,"Para transferir necesitás al menos 2 cuentas activas. Agregá o reactivá un banco (o Efectivo) en “Editar bancos”.");
+        return;
+      }
+      type=next; paintSeg();
+    });
   });
   sheet.querySelectorAll("[data-seg-fixed]").forEach(function(b){
     b.addEventListener("click",function(){ fixed=b.getAttribute("data-seg-fixed")==="fijo"; paintSeg(); });
@@ -1336,8 +1470,11 @@ function dueForm(existing){
     var selA=sheet.querySelector("#d-account");
     var bal=accountBalance(selA.value).current;
     var amt=parseAmount(sheet.querySelector("#d-amount").value);
-    var txt="Saldo actual de "+accountName(selA.value)+": "+eur(bal);
+    var txt="Saldo actual de "+accountLabel(selA.value)+": "+eur(bal);
     if(!isNaN(amt)&&amt>0) txt+=" · después de pagar este vencimiento: "+eur(round2(bal-amt));
+    var dueAcct=accountById(selA.value);
+    if(dueAcct && dueAcct.archived)
+      txt+=" · ⚠ Banco archivado: elegí un banco activo para que se descuente de ahí.";
     sheet.querySelector("#d-balance-hint").textContent=txt;
   }
   sheet.querySelector("#d-account").addEventListener("change",updateDueHint);
@@ -1422,8 +1559,11 @@ function payDueForm(due){
     var selA=sheet.querySelector("#p-account");
     var bal=accountBalance(selA.value).current;
     var amt=parseAmount(sheet.querySelector("#p-amount").value);
-    var txt="Saldo antes: "+eur(bal)+" en "+accountName(selA.value);
+    var txt="Saldo antes: "+eur(bal)+" en "+accountLabel(selA.value);
     if(!isNaN(amt)&&amt>0) txt+=" · saldo después del pago: "+eur(round2(bal-amt));
+    var payAcct=accountById(selA.value);
+    if(payAcct && payAcct.archived)
+      txt+=" · ⚠ Banco archivado: elegí un banco activo para pagar desde ahí.";
     sheet.querySelector("#p-balance-hint").textContent=txt;
   }
   sheet.querySelector("#p-account").addEventListener("change",updatePayHint);
@@ -1467,86 +1607,297 @@ function payDueForm(due){
   });
 }
 
-/* ---------- Bancos / cuentas: gestionar ---------- */
-function accountsForm(){
+/* ---------- Bancos / cuentas: gestionar (1 a 19 bancos + Efectivo) ---------- */
+function parseSignedInitial(raw){
+  raw=String(raw||"").trim();
+  if(!raw) return 0;
+  var neg=raw.charAt(0)==="-";
+  var v=parseAmount(neg?raw.slice(1):raw);
+  if(isNaN(v)) return NaN;
+  return neg?-v:v;
+}
+function accountsForm(focusId){
+  var banks=bankAccounts(), active=activeAccounts(), archived=archivedAccounts();
+  var cash=cashAccount();
+  var cashTxt=cash?(cash.archived?"archivado":"activo"):"no creado";
+  var overLimit=banks.length>MAX_BANKS;
   var html="<h3>Bancos y cuentas</h3>"+
-    '<div class="sheet-sub">Renombrá cada banco (ej.: el nombre real), cargá su saldo inicial y el saldo actual se calcula solo con ingresos, gastos, vencimientos pagados y transferencias. El saldo inicial es el que tenía la cuenta antes de empezar a cargar movimientos acá.</div>'+
-    '<div class="form-error"></div>';
-  state.accounts.forEach(function(a){
+    '<div class="sheet-sub">Trabajás con <b>1 a '+MAX_BANKS+' bancos</b>: agregá solo los que usás y '+
+    'archivá o eliminá los que no. <b>Efectivo</b> es una cuenta aparte y no cuenta dentro de los '+
+    MAX_BANKS+'. El saldo inicial es el que tenía cada cuenta antes de empezar a cargar movimientos acá; '+
+    'el saldo actual se calcula solo.</div>'+
+    '<div class="acct-counter"><b>'+banks.length+"/"+MAX_BANKS+" bancos</b> · "+
+    activeBanks().length+" banco(s) activo(s) · "+
+    banks.filter(function(a){return a.archived;}).length+" archivado(s) · "+
+    "Efectivo: "+cashTxt+" (no cuenta en los "+MAX_BANKS+")</div>";
+  if(overLimit){
+    html+='<div class="warn-box">⚠ Tenés '+banks.length+" bancos, más que el máximo de "+MAX_BANKS+
+      " (por ejemplo, de un backup importado). No perdés nada y podés seguir usándolos, archivándolos y "+
+      "reactivándolos, pero no podés agregar bancos nuevos hasta eliminar "+
+      (banks.length-MAX_BANKS+1)+" y bajar de "+MAX_BANKS+".</div>";
+  }else if(!canAddBank()){
+    html+='<div class="warn-box">Llegaste al máximo de '+MAX_BANKS+" bancos. Para agregar otro, primero "+
+      "eliminá uno (archivar no libera cupo: los archivados también cuentan en los "+MAX_BANKS+").</div>";
+  }
+  html+='<div class="form-error"></div>';
+
+  function accountBox(a, group, idx){
     var b=accountBalance(a.id);
-    html+='<div class="acct-edit" data-acct="'+esc(a.id)+'">'+
-      '<div class="row"><div class="grow"><div class="title">'+esc(a.name)+'</div>'+
-      '<div class="meta">Saldo actual: <b>'+eur(b.current)+"</b></div></div></div>"+
+    var usage=accountUsage(a.id);
+    var lastBank=isLastActiveBank(a);
+    var badges=(isCashAccount(a)?' <span class="badge teal">Efectivo</span>':' <span class="badge teal">Banco</span>')+
+      (a.archived?' <span class="badge grey">Archivado</span>':' <span class="badge green">Activo</span>');
+    var meta="Saldo actual: <b>"+eur(b.current)+"</b> · "+
+      usage.movements+" movimiento(s) · "+usage.dues+" vencimiento(s)";
+    if(lastBank) meta+="<br>Es el único banco activo: no se puede archivar ni eliminar. Agregá o reactivá otro banco primero.";
+    if(a.archived) meta+="<br>No aparece en Inicio ni en los selectores; su saldo sigue incluido en el total.";
+    return '<div class="acct-edit" data-acct="'+esc(a.id)+'">'+
+      '<div class="row"><div class="grow"><div class="title">'+esc(a.name)+badges+'</div>'+
+      '<div class="meta">'+meta+"</div></div></div>"+
       '<div class="two"><div class="field" style="margin:6px 0"><label>Nombre</label>'+
       '<input data-acct-name aria-label="Nombre de '+esc(a.name)+'" value="'+esc(a.name)+'"></div>'+
       '<div class="field" style="margin:6px 0"><label>Saldo inicial (€)</label>'+
       '<input data-acct-initial aria-label="Saldo inicial de '+esc(a.name)+'" inputmode="decimal" value="'+amountInputValue(a.initialBalance)+'"></div></div>'+
-      '<div class="sheet-actions" style="margin-top:6px">'+
-      '<button type="button" class="btn cancel" aria-label="Eliminar '+esc(a.name)+'" data-acct-del="'+esc(a.id)+'">Eliminar</button>'+
-      '<button type="button" class="btn teal" aria-label="Guardar '+esc(a.name)+'" data-acct-save="'+esc(a.id)+'">Guardar</button></div></div>';
-  });
-  html+='<div class="acct-edit"><div class="title" style="font-weight:bold">＋ Agregar banco/cuenta</div>'+
-    '<div class="two"><div class="field" style="margin:6px 0"><label for="new-acct-name">Nombre</label>'+
-    '<input id="new-acct-name" placeholder="Ej.: Banco 4, PayPal"></div>'+
+      '<div class="acct-actions">'+
+      '<button type="button" class="btn teal" aria-label="Guardar '+esc(a.name)+'" data-acct-save="'+esc(a.id)+'">Guardar</button>'+
+      (a.archived
+        ? '<button type="button" class="btn ghost" aria-label="Reactivar '+esc(a.name)+'" data-acct-reactivate="'+esc(a.id)+'">↩ Reactivar</button>'
+        : '<button type="button" class="btn archive-btn" aria-label="Archivar '+esc(a.name)+'" data-acct-archive="'+esc(a.id)+'"'+(lastBank?" disabled":"")+'>📦 Archivar</button>')+
+      '<button type="button" class="btn move-btn" aria-label="Subir '+esc(a.name)+'" data-acct-up="'+esc(a.id)+'"'+(idx===0?" disabled":"")+'>↑ Subir</button>'+
+      '<button type="button" class="btn move-btn" aria-label="Bajar '+esc(a.name)+'" data-acct-down="'+esc(a.id)+'"'+(idx===group.length-1?" disabled":"")+'>↓ Bajar</button>'+
+      '<button type="button" class="btn delete-btn" aria-label="Eliminar '+esc(a.name)+'" data-acct-del="'+esc(a.id)+'"'+(lastBank?" disabled":"")+'>🗑 Eliminar</button>'+
+      "</div></div>";
+  }
+
+  html+='<div class="acct-section">Cuentas activas ('+active.length+")</div>";
+  if(active.length) html+=active.map(function(a,i){return accountBox(a,active,i);}).join("");
+  else html+='<div class="empty">No hay cuentas activas.</div>';
+  if(archived.length){
+    html+='<div class="acct-section">Archivadas ('+archived.length+")</div>"+
+      '<p class="small muted" style="margin:2px 0 6px">Ocultas de Inicio y de los selectores. Su saldo sigue en el total y el historial queda intacto.</p>'+
+      archived.map(function(a,i){return accountBox(a,archived,i);}).join("");
+  }
+
+  var nextBankNum=banks.length+1;
+  html+='<div class="acct-edit"><div class="title" style="font-weight:bold">＋ Agregar banco</div>'+
+    '<p class="small muted" style="margin:4px 0">Solo se muestran los bancos que creás: si usás 3, se ven 3.</p>'+
+    '<div class="two"><div class="field" style="margin:6px 0"><label for="new-acct-name">Nombre del banco</label>'+
+    '<input id="new-acct-name" placeholder="Ej.: Banco '+nextBankNum+', Intesa, PayPal"></div>'+
     '<div class="field" style="margin:6px 0"><label for="new-acct-initial">Saldo inicial (€)</label>'+
     '<input id="new-acct-initial" inputmode="decimal" placeholder="0,00"></div></div>'+
-    '<button type="button" class="btn primary" data-acct-add>Agregar cuenta</button></div>'+
+    '<div class="btn-stack" style="margin:8px 0 0">'+
+    '<button type="button" class="btn primary" data-acct-add'+(canAddBank()?"":" disabled")+'>＋ Agregar banco ('+
+      banks.length+"/"+MAX_BANKS+")</button>";
+  if(!cash){
+    html+='<button type="button" class="btn ghost" data-acct-add-cash>＋ Agregar Efectivo (cuenta aparte, no cuenta en los '+
+      MAX_BANKS+")</button>"+
+      '<p class="small muted" style="margin:0">Para Efectivo usa el saldo inicial de arriba; el nombre queda “Efectivo” si dejás el campo vacío.</p>';
+  }
+  html+="</div></div>"+
     '<div class="btn-stack"><button type="button" class="btn cancel" data-close>Cerrar</button></div>';
   var sheet=openSheet(html);
   sheet.querySelector("[data-close]").addEventListener("click",closeSheet);
+  if(focusId){
+    var box=sheet.querySelector('[data-acct="'+focusId+'"]');
+    if(box && box.scrollIntoView) box.scrollIntoView({block:"center"});
+  }
   function validName(name, exceptId){
     if(!name) return "El nombre no puede estar vacío.";
     var dup=state.accounts.some(function(a){
       return a.id!==exceptId && normalizeName(a.name)===normalizeName(name);
     });
-    if(dup) return "Ya hay un banco/cuenta con ese nombre.";
+    if(dup) return "Ya hay un banco/cuenta con ese nombre (sin importar mayúsculas ni acentos).";
     return null;
+  }
+  function refresh(focus, msg){
+    save(); renderAll(); accountsForm(focus);
+    if(msg) toast(msg);
   }
   sheet.querySelectorAll("[data-acct-save]").forEach(function(btn){
     btn.addEventListener("click",function(){
       var id=btn.getAttribute("data-acct-save");
-      var box=sheet.querySelector('[data-acct="'+id+'"]');
-      var name=box.querySelector("[data-acct-name]").value.trim();
-      var rawInit=box.querySelector("[data-acct-initial]").value.trim();
-      var initial=rawInit?parseAmount(rawInit.replace(/^-/,"")):0;
-      if(rawInit.charAt(0)==="-" && !isNaN(initial)) initial=-initial;
+      var boxEl=sheet.querySelector('[data-acct="'+id+'"]');
+      var name=boxEl.querySelector("[data-acct-name]").value.trim();
+      var initial=parseSignedInitial(boxEl.querySelector("[data-acct-initial]").value);
       var err=validName(name,id);
       if(err) return fieldError(sheet,err);
       if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido (ej.: 1.250,50).");
       var acct=accountById(id); if(!acct) return;
       acct.name=name; acct.initialBalance=round2(initial);
-      save(); renderAll(); accountsForm();
-      toast("Cuenta «"+name+"» guardada. Saldo actual: "+eur(accountBalance(id).current)+".");
+      refresh(id,"Cuenta «"+name+"» guardada. Saldo actual: "+eur(accountBalance(id).current)+".");
     });
+  });
+  sheet.querySelectorAll("[data-acct-archive]").forEach(function(btn){
+    btn.addEventListener("click",function(){
+      var acct=accountById(btn.getAttribute("data-acct-archive")); if(!acct) return;
+      if(isLastActiveBank(acct))
+        return fieldError(sheet,"No se puede archivar «"+acct.name+"»: es el único banco activo. Agregá o reactivá otro banco primero.");
+      acct.archived=true;
+      refresh(acct.id,"«"+acct.name+"» archivado: ya no aparece en Inicio ni en los selectores. Su saldo ("+
+        eur(accountBalance(acct.id).current)+") sigue incluido en el total.");
+    });
+  });
+  sheet.querySelectorAll("[data-acct-reactivate]").forEach(function(btn){
+    btn.addEventListener("click",function(){
+      var acct=accountById(btn.getAttribute("data-acct-reactivate")); if(!acct) return;
+      acct.archived=false;
+      refresh(acct.id,"«"+acct.name+"» reactivado: vuelve a aparecer en Inicio y en los selectores.");
+    });
+  });
+  function moveAccount(id, dir){
+    var idx=-1, i;
+    for(i=0;i<state.accounts.length;i++) if(state.accounts[i].id===id) idx=i;
+    if(idx<0) return;
+    var acct=state.accounts[idx];
+    var j=idx+dir;
+    while(j>=0 && j<state.accounts.length && !!state.accounts[j].archived!==!!acct.archived) j+=dir;
+    if(j<0||j>=state.accounts.length) return;
+    var tmp=state.accounts[idx]; state.accounts[idx]=state.accounts[j]; state.accounts[j]=tmp;
+    refresh(id,"«"+acct.name+"» "+(dir<0?"subió":"bajó")+" en el orden. Las primeras cuentas activas son las que se ven en Inicio.");
+  }
+  sheet.querySelectorAll("[data-acct-up]").forEach(function(btn){
+    btn.addEventListener("click",function(){ moveAccount(btn.getAttribute("data-acct-up"),-1); });
+  });
+  sheet.querySelectorAll("[data-acct-down]").forEach(function(btn){
+    btn.addEventListener("click",function(){ moveAccount(btn.getAttribute("data-acct-down"),1); });
   });
   sheet.querySelectorAll("[data-acct-del]").forEach(function(btn){
     btn.addEventListener("click",function(){
-      var id=btn.getAttribute("data-acct-del");
-      var acct=accountById(id); if(!acct) return;
-      var usedMov=state.movements.some(function(m){return m.accountId===id||m.toAccountId===id;});
-      var usedDue=state.dues.some(function(d){return d.accountId===id;});
-      if(usedMov||usedDue){
-        return fieldError(sheet,"No se puede eliminar «"+acct.name+"» porque tiene "+
-          (usedMov?"movimientos":"")+(usedMov&&usedDue?" y ":"")+(usedDue?"vencimientos":"")+
-          " asignados. Primero cambialos a otro banco.");
-      }
-      if(state.accounts.length<=1) return fieldError(sheet,"Tiene que quedar al menos un banco/cuenta.");
-      state.accounts=state.accounts.filter(function(a){return a.id!==id;});
-      save(); renderAll(); accountsForm();
-      toast("Cuenta «"+acct.name+"» eliminada.");
+      var acct=accountById(btn.getAttribute("data-acct-del")); if(!acct) return;
+      if(isLastActiveBank(acct))
+        return fieldError(sheet,"No se puede eliminar «"+acct.name+"»: es el único banco activo. Agregá o reactivá otro banco primero.");
+      deleteAccountForm(acct);
     });
   });
-  sheet.querySelector("[data-acct-add]").addEventListener("click",function(){
+  var addBtn=sheet.querySelector("[data-acct-add]");
+  if(addBtn) addBtn.addEventListener("click",function(){
+    if(!canAddBank())
+      return fieldError(sheet,"Ya tenés "+bankCount()+" bancos (máximo "+MAX_BANKS+"). Eliminá uno para agregar otro; archivar no libera cupo.");
     var name=sheet.querySelector("#new-acct-name").value.trim();
-    var rawInit=sheet.querySelector("#new-acct-initial").value.trim();
-    var initial=rawInit?parseAmount(rawInit.replace(/^-/,"")):0;
-    if(rawInit.charAt(0)==="-" && !isNaN(initial)) initial=-initial;
+    var initial=parseSignedInitial(sheet.querySelector("#new-acct-initial").value);
     var err=validName(name,null);
     if(err) return fieldError(sheet,err);
     if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido.");
-    state.accounts.push({id:uid(), name:name, initialBalance:round2(initial)});
+    var acct={id:uid(), name:name, kind:"banco", archived:false, initialBalance:round2(initial)};
+    var last=state.accounts[state.accounts.length-1];
+    if(last && isCashAccount(last)) state.accounts.splice(state.accounts.length-1,0,acct);
+    else state.accounts.push(acct);
+    refresh(acct.id,"Banco «"+name+"» agregado ("+bankCount()+"/"+MAX_BANKS+") con saldo inicial "+eur(initial)+".");
+  });
+  var addCashBtn=sheet.querySelector("[data-acct-add-cash]");
+  if(addCashBtn) addCashBtn.addEventListener("click",function(){
+    if(cashAccount()) return fieldError(sheet,"Efectivo ya existe: no se puede duplicar.");
+    var name=sheet.querySelector("#new-acct-name").value.trim()||"Efectivo";
+    var initial=parseSignedInitial(sheet.querySelector("#new-acct-initial").value);
+    var err=validName(name,null);
+    if(err) return fieldError(sheet,err);
+    if(isNaN(initial)) return fieldError(sheet,"El saldo inicial no es válido.");
+    var acct={id:"efectivo", name:name, kind:"efectivo", archived:false, initialBalance:round2(initial)};
+    if(accountById(acct.id)) acct.id=uid();
+    state.accounts.push(acct);
+    refresh(acct.id,"Efectivo «"+name+"» agregado con saldo inicial "+eur(initial)+". No cuenta dentro de los "+MAX_BANKS+" bancos.");
+  });
+}
+
+function deleteAccountForm(acct){
+  var usage=accountUsage(acct.id);
+  var bal=accountBalance(acct.id);
+  var destinations=activeAccounts().filter(function(a){return a.id!==acct.id;});
+  var canArchive=!acct.archived && !isLastActiveBank(acct);
+  var html="<h3>Eliminar "+esc(acct.name)+"</h3>";
+  if(usage.total===0){
+    html+='<div class="sheet-sub">«'+esc(acct.name)+'» no tiene movimientos, transferencias ni vencimientos, '+
+      'así que se puede borrar directo.'+
+      (acct.initialBalance!==0
+        ? ' Ojo: su saldo inicial es <b>'+eur(acct.initialBalance)+'</b> y al eliminarlo el total baja en ese importe.'
+        : ' Su saldo es '+eur(bal.current)+'.')+"</div>"+
+      '<div class="form-error"></div>'+
+      '<div class="btn-stack">'+
+      '<button type="button" class="btn danger" data-del-confirm>🗑 Sí, eliminar '+esc(acct.name)+"</button>"+
+      (canArchive?'<button type="button" class="btn archive-btn" data-del-archive>📦 Archivar en vez de eliminar</button>':"")+
+      '<button type="button" class="btn cancel" data-del-cancel>Cancelar</button></div>';
+  }else{
+    html+='<div class="sheet-sub">«'+esc(acct.name)+'» está en uso: <b>'+usage.movements+
+      " movimiento(s)</b> (incluye transferencias) y <b>"+usage.dues+" vencimiento(s)</b>. "+
+      "Para no perder historial tenés dos caminos:</div>"+
+      '<div class="info-box"><b>1) Reasignar todo a otra cuenta activa y eliminar.</b> '+
+      "Los movimientos, las transferencias (origen y destino) y los vencimientos pasan a la cuenta que elijas. "+
+      "Para conservar el saldo total, el saldo inicial de «"+esc(acct.name)+"» ("+eur(acct.initialBalance)+
+      ") se suma al saldo inicial de la cuenta destino.</div>"+
+      '<div class="field"><label for="del-dest">Cuenta destino (activa)</label>'+
+      '<select id="del-dest">'+destinations.map(function(a){
+        return '<option value="'+esc(a.id)+'">'+esc(a.name)+" — saldo "+eur(accountBalance(a.id).current)+"</option>";
+      }).join("")+"</select>"+
+      '<div class="hint" id="del-dest-hint"></div></div>'+
+      '<div class="info-box"><b>2) '+(acct.archived?"Dejarlo archivado.":"Archivar.")+"</b> "+
+      (acct.archived
+        ? "Ya está archivado: no aparece en Inicio ni en los selectores, pero su saldo ("+eur(bal.current)+
+          ") sigue incluido en el total y visible en archivadas. Cancelá y queda como está; podés reactivarlo cuando quieras."
+        : "Deja de aparecer en Inicio y en los selectores, pero su saldo ("+eur(bal.current)+
+          ") sigue incluido en el total y visible en archivadas. Podés reactivarlo cuando quieras.")+
+      "</div>"+
+      '<div class="form-error"></div>'+
+      '<div class="btn-stack">'+
+      '<button type="button" class="btn danger" data-del-reassign>Reasignar todo y eliminar '+esc(acct.name)+"</button>"+
+      (canArchive?'<button type="button" class="btn archive-btn" data-del-archive>📦 Archivar en vez de eliminar</button>':"")+
+      '<button type="button" class="btn cancel" data-del-cancel>Cancelar</button></div>';
+  }
+  var sheet=openSheet(html);
+  sheet.querySelector("[data-del-cancel]").addEventListener("click",function(){ accountsForm(acct.id); });
+  var archiveBtn=sheet.querySelector("[data-del-archive]");
+  if(archiveBtn) archiveBtn.addEventListener("click",function(){
+    acct.archived=true; save(); renderAll(); accountsForm(acct.id);
+    toast("«"+acct.name+"» archivado: oculto de Inicio y selectores, saldo incluido en el total.");
+  });
+  var confirmBtn=sheet.querySelector("[data-del-confirm]");
+  if(confirmBtn) confirmBtn.addEventListener("click",function(){
+    state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
     save(); renderAll(); accountsForm();
-    toast("Cuenta «"+name+"» agregada con saldo inicial "+eur(initial)+".");
+    toast("Cuenta «"+acct.name+"» eliminada. Quedan "+bankCount()+"/"+MAX_BANKS+" bancos.");
+  });
+  var destSel=sheet.querySelector("#del-dest");
+  function updateDestHint(){
+    if(!destSel) return;
+    var dest=accountById(destSel.value);
+    var hint=sheet.querySelector("#del-dest-hint");
+    if(!dest||!hint) return;
+    var internal=state.movements.filter(function(m){
+      return m.type==="transferencia" &&
+        ((m.accountId===acct.id&&m.toAccountId===dest.id)||
+         (m.accountId===dest.id&&m.toAccountId===acct.id));
+    }).length;
+    hint.textContent="Saldo inicial de "+dest.name+": "+eur(dest.initialBalance)+" → "+
+      eur(round2(dest.initialBalance+acct.initialBalance))+
+      " (se le suma el de "+acct.name+"). El saldo total no cambia."+
+      (internal?(" Las "+internal+" transferencia(s) entre "+acct.name+" y "+dest.name+
+        " se eliminan porque quedan dentro de la misma cuenta; el saldo tampoco cambia."):"");
+  }
+  if(destSel){ destSel.addEventListener("change",updateDestHint); updateDestHint(); }
+  var reassignBtn=sheet.querySelector("[data-del-reassign]");
+  if(reassignBtn) reassignBtn.addEventListener("click",function(){
+    var dest=destSel?accountById(destSel.value):null;
+    if(!dest||dest.archived||dest.id===acct.id)
+      return fieldError(sheet,"Elegí una cuenta destino activa, distinta de la que eliminás.");
+    var internalRemoved=0;
+    state.movements=state.movements.filter(function(m){
+      if(m.type==="transferencia" &&
+         ((m.accountId===acct.id&&m.toAccountId===dest.id)||
+          (m.accountId===dest.id&&m.toAccountId===acct.id))){
+        internalRemoved++; return false;
+      }
+      if(m.accountId===acct.id){ m.accountId=dest.id; m.account=dest.name; }
+      if(m.toAccountId===acct.id){ m.toAccountId=dest.id; m.toAccount=dest.name; }
+      return true;
+    });
+    state.dues.forEach(function(d){
+      if(d.accountId===acct.id){ d.accountId=dest.id; d.account=dest.name; }
+    });
+    dest.initialBalance=round2(dest.initialBalance+acct.initialBalance);
+    state.accounts=state.accounts.filter(function(a){return a.id!==acct.id;});
+    save(); renderAll(); accountsForm(dest.id);
+    toast("«"+acct.name+"» eliminado: todo pasó a «"+dest.name+
+      "» y el saldo total se conservó ("+eur(totalBalance())+")."+
+      (internalRemoved?(" Se quitaron "+internalRemoved+" transferencia(s) interna(s) entre ambas cuentas."):""));
   });
 }
 
@@ -1747,8 +2098,11 @@ function download(filename, content, mime){
 }
 function exportJSON(){
   var payload={
-    app:"Casa Tracker", version:2, exportedAt:new Date().toISOString(), currency:"EUR",
-    accounts:state.accounts,
+    app:"Casa Tracker", version:3, exportedAt:new Date().toISOString(), currency:"EUR",
+    accounts:state.accounts.map(function(a,i){
+      return {id:a.id, name:a.name, kind:a.kind||"banco", archived:!!a.archived,
+        order:i, initialBalance:a.initialBalance};
+    }),
     movements:state.movements, dues:state.dues,
     categories:state.categories, budgets:state.budgets, lastBackup:state.lastBackup
   };
@@ -1791,8 +2145,14 @@ function handleImportFile(file){
     var sheet=openSheet(
       "<h3>Importar backup</h3>"+
       '<div class="sheet-sub">El archivo trae <b>'+clean.movements.length+" movimientos</b>, <b>"+
-      clean.dues.length+" vencimientos</b> y <b>"+clean.accounts.length+
-      " bancos/cuentas</b>. ¿Cómo lo importamos?</div>"+
+      clean.dues.length+" vencimientos</b> y <b>"+
+      clean.accounts.filter(function(a){return a.kind!=="efectivo";}).length+"/"+MAX_BANKS+" bancos</b>"+
+      (clean.accounts.some(function(a){return a.kind==="efectivo";})?" + Efectivo":"")+
+      " ("+clean.accounts.filter(function(a){return a.archived;}).length+" cuenta(s) archivada(s))"+
+      (clean.accounts.filter(function(a){return a.kind!=="efectivo";}).length>MAX_BANKS
+        ? ". Supera el máximo de "+MAX_BANKS+" bancos: se importan todos sin perder datos, pero no vas a poder agregar bancos nuevos hasta bajar de "+MAX_BANKS+" eliminando."
+        : "")+
+      ". ¿Cómo lo importamos?</div>"+
       '<div class="btn-stack">'+
       '<button type="button" class="btn teal" data-import-mode="merge">Fusionar (suma sin duplicar)</button>'+
       '<button type="button" class="btn primary" data-import-mode="replace">Reemplazar todo lo actual</button>'+
@@ -1803,7 +2163,10 @@ function handleImportFile(file){
         var mode=b.getAttribute("data-import-mode");
         if(mode==="replace"){
           state=pendingImport;
-          toast("Backup importado: se reemplazaron todos los datos.");
+          toast("Backup importado: se reemplazaron todos los datos."+
+            (bankCount()>MAX_BANKS
+              ? " Tenés "+bankCount()+" bancos: podés usarlos, pero no agregar nuevos hasta bajar de "+MAX_BANKS+" eliminando."
+              : ""));
         }else{
           /* Mapear cuentas importadas: por id, si no por nombre; crear las que falten. */
           var acctMap={};
@@ -1814,7 +2177,11 @@ function handleImportFile(file){
               return normalizeName(x.name)===normalizeName(a.name);
             })[0];
             if(byName){ acctMap[a.id]=byName.id; return; }
-            state.accounts.push({id:a.id, name:a.name, initialBalance:a.initialBalance});
+            if(a.kind==="efectivo" && cashAccount()){
+              acctMap[a.id]=cashAccount().id; return; /* Efectivo no se duplica */
+            }
+            state.accounts.push({id:a.id, name:a.name, kind:a.kind||"banco",
+              archived:!!a.archived, initialBalance:a.initialBalance});
             acctMap[a.id]=a.id;
           });
           pendingImport.movements.forEach(function(m){
@@ -1844,7 +2211,10 @@ function handleImportFile(file){
           Object.keys(pendingImport.budgets).forEach(function(c){
             if(!(c in state.budgets)) state.budgets[c]=pendingImport.budgets[c];
           });
-          toast("Fusión lista: +"+addedM+" movimientos, +"+addedD+" vencimientos (sin duplicados).");
+          toast("Fusión lista: +"+addedM+" movimientos, +"+addedD+" vencimientos (sin duplicados)."+
+            (bankCount()>MAX_BANKS
+              ? " Quedan "+bankCount()+" bancos: podés usarlos, pero no agregar nuevos hasta bajar de "+MAX_BANKS+" eliminando."
+              : ""));
         }
         pendingImport=null;
         save(); closeSheet(); renderAll();
@@ -1924,6 +2294,11 @@ document.addEventListener("click",function(e){
     if(cd) exportDuesICS([cd], "casa-tracker-"+icsFileSlug(cd.name)+".ics");
   }
   else if(action==="manage-accounts") accountsForm();
+  else if(action==="toggle-accounts"){
+    var ctx=el.getAttribute("data-context")||"inicio";
+    ui.accountsExpanded[ctx]=!ui.accountsExpanded[ctx];
+    renderAll();
+  }
   else if(action==="export-json") exportJSON();
   else if(action==="import-json") document.getElementById("import-file").click();
   else if(action==="export-csv-all"){
@@ -1948,7 +2323,7 @@ document.addEventListener("click",function(e){
     var sheet=openSheet(
       "<h3>Borrar todos los datos</h3>"+
       '<div class="sheet-sub">Esto elimina <b>'+state.movements.length+" movimientos</b> y <b>"+
-      state.dues.length+" vencimientos</b> de este teléfono y no se puede deshacer. "+
+      state.dues.length+" vencimientos</b> de este teléfono, y los bancos vuelven a Banco 1, Banco 2, Banco 3 y Efectivo. No se puede deshacer. "+
       "Si no hiciste backup, exportá el JSON primero.</div>"+
       '<div class="field"><label for="wipe-confirm">Escribí BORRAR para confirmar</label>'+
       '<input id="wipe-confirm" autocomplete="off" placeholder="BORRAR"></div>'+
@@ -1984,6 +2359,10 @@ window.CasaTracker={parseAmount:parseAmount, addMonthsClamped:addMonthsClamped,
   accountBalance:accountBalance, totalBalance:totalBalance,
   buildCalendarICS:buildCalendarICS, icsEscape:icsEscape, icsFileSlug:icsFileSlug,
   exportDuesICS:exportDuesICS, googleCalendarUrl:googleCalendarUrl, addDays:addDays,
+  MAX_BANKS:MAX_BANKS, bankCount:bankCount, canAddBank:canAddBank,
+  activeAccounts:activeAccounts, archivedAccounts:archivedAccounts,
+  activeBanks:activeBanks, bankAccounts:bankAccounts, cashAccount:cashAccount,
+  accountOptionsHtml:accountOptionsHtml, balancesCardHtml:balancesCardHtml,
   getState:function(){ return state; }};
 </script>
 <script>
